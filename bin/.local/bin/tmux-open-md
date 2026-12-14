@@ -1,21 +1,157 @@
 #!/usr/bin/env bash
-# tmux-open-md — pick a markdown file and open it in its own window, in nvim.
+# tmux-open-md — pick a markdown file named in this pane, and open it in nvim.
 #
-#   tmux-open-md <pane-id>        scrape the roots, pick through fzf, open
+#   tmux-open-md <pane-id>        scrape the pane, pick through fzf, open
+#   tmux-open-md --extract <dir>  read pane text on stdin, print the candidates
 #   tmux-open-md --list <root>... print the candidate list for those roots
+#   tmux-open-md --list-default <dir> | --list-wide   the two fallback sets
 #
 # Bound to prefix+m through display-popup, reached via run-shell so that
 # `#{pane_id}` is expanded before the popup runs — display-popup does not expand
 # formats in its shell-command, and a binding that assumes otherwise opens and
 # shuts in silence. See the note above `bind m` in .tmux.conf.
 #
-# --list is the seam the tests drive: roots in, candidates out, no tmux and no
-# picker. Each line is  <display>\t<absolute path>  — fzf shows the first column
-# and the second is what gets opened. Tab-separated because a filename may
-# contain spaces and a space-separated column would split it.
+# THE PANE IS THE SOURCE, and the walk below is the fallback. That is a reversal:
+# this key used to answer "which markdown changed most recently on disk", walking
+# the repo root and $TMPDIR sorted by mtime. It is a reasonable question and it
+# was the wrong one — standing in a repo while any agent is writing handoffs, the
+# list is temp files you have never seen, and the document you actually want is
+# the one whose name just scrolled past. ADR 0012 carries the argument.
+#
+# --extract and --list are the seams the tests drive: text or roots in,
+# candidates out, no tmux and no picker. Each line is
+#   <display>\t<absolute path>\t<line>
+# — fzf shows the first column, opens the second, and jumps to the third when the
+# text carried one. --list emits only the first two, and `cut -f3` on a
+# two-column line is empty, which is how one picker eats from both sources.
+#
+# Two verbs at the picker: enter opens in nvim, ctrl-y copies the absolute path.
+# ctrl-a and ctrl-w reload the list from the disk fallbacks.
 set -euo pipefail
 
+# The pane is read this far back and no further. The scrollback itself holds
+# 200,000 lines; this is a reading window, not a search — a name from four
+# thousand lines ago is not one you are reacting to, and every line costs.
+DEPTH=300
+
+# --------------------------------------------------------- reading the pane ---
+#
+# ONE AWK PROCESS FOR THE WHOLE PANE. That is the entire performance story, and
+# performance here is a correctness property: this runs inside a popup that shows
+# nothing at all until it returns, so a slow extractor does not read as slow, it
+# reads as a key that does nothing. The picker this replaced recognised paths by
+# forking two seds per token, which measured 3.9s on 300 lines — the same input
+# this does in about 0.01s. That latency is why prefix+g looked broken, and in
+# the end why it was removed rather than repaired.
+#
+# The recogniser is narrow because markdown lets it be: a candidate has to end in
+# `.md`. A general path recogniser cannot be, and has to lean entirely on the
+# existence check, since `3/4` and `src/main.ts` are the same shape.
+#
+# Two passes over each line rather than one tokeniser. Quoted runs first, so a
+# name containing spaces survives as one string; then a plain split, which also
+# re-offers the words inside those quotes. That is a few redundant candidates and
+# no wrong ones — the existence check and the de-duplication below absorb them —
+# in exchange for not hand-rolling a scanner in awk.
+_md_candidates() { # stdin: pane text  ->  <token>\t<line>
+  awk -v q="'" '
+    # A trailing line reference belongs to the message, not to the name.
+    # Sentence punctuation comes off FIRST: compiler output ends the whole thing
+    # with a colon, and a :line pattern anchored on a digit never matches while
+    # that colon is still attached.
+    function offer(tok,   s, ln) {
+      s = tok
+      sub(/[]).,;:!?}]+$/, "", s)
+      ln = ""
+      if (match(s, /:[0-9]+:[0-9]+$/)) {
+        ln = substr(s, RSTART + 1); sub(/:.*$/, "", ln)
+        s  = substr(s, 1, RSTART - 1)
+      } else if (match(s, /:[0-9]+$/)) {
+        ln = substr(s, RSTART + 1)
+        s  = substr(s, 1, RSTART - 1)
+      }
+      # Anchored. An unanchored test also matches thing.mdx, which is a
+      # different format that opens differently.
+      if (s ~ /\.md$/) print s "\t" ln
+    }
+    # st and len are saved BEFORE offer() runs, because offer() calls match()
+    # itself and RSTART/RLENGTH are globals in awk. Reading them afterwards
+    # advances r by the failed match inside offer — substr(r, -1) is the whole
+    # string — and the loop never terminates. Cost one hung test suite.
+    function quoted(line, ch,   r, st, len) {
+      r = line
+      while (match(r, ch "[^" ch "]*" ch)) {
+        st = RSTART; len = RLENGTH
+        offer(substr(r, st + 1, len - 2))
+        r = substr(r, st + len)
+      }
+    }
+    { a[NR] = $0 }
+    END {
+      # Reversed, so "most recent" is simply "seen first" and the de-duplication
+      # downstream keeps the recent occurrence. The path you are reacting to is
+      # the one that just printed — emphatically not the one with the newest
+      # mtime, which is the question the walk answers.
+      for (i = NR; i > 0; i--) {
+        line = a[i]
+        if (line !~ /\./) continue    # cheap pre-filter: no dot, no .md
+        quoted(line, "\"")
+        quoted(line, q)
+        n = split(line, t, "[ \t\"" q "(),<>]+")
+        for (j = 1; j <= n; j++) offer(t[j])
+      }
+    }
+  '
+}
+
+# EXISTENCE IS THE FILTER. Almost any word can look like a path, so a recogniser
+# tuned to avoid false positives would miss the real ones; instead every candidate
+# is resolved and dropped unless it is a file that is really there. `-f` and not
+# `-e`, because a directory is not something to open in an editor — and a
+# directory named `notes.md` is not a stretch.
+#
+# De-duplicated BEFORE the existence check as well as after: the check is a shell
+# builtin and free, but the path normalisation below forks, and a name printed
+# forty times should pay for that once.
+extract() { # <base-dir>   stdin: pane text
+  local base path line abs display
+  base="$(cd -P "$1" 2>/dev/null && pwd)" || base="$PWD"
+
+  _md_candidates \
+    | awk '!seen[$0]++' \
+    | while IFS="$(printf '\t')" read -r path line; do
+        [ -n "${path:-}" ] || continue
+        case "$path" in
+          "~")   continue ;;
+          "~/"*) path="$HOME/${path#\~/}" ;;
+        esac
+        case "$path" in
+          /*) abs="$path" ;;
+          *)  abs="$base/$path" ;;
+        esac
+        [ -f "$abs" ] || continue
+
+        abs="$(cd -P "$(dirname "$abs")" 2>/dev/null && pwd)/$(basename "$abs")" || continue
+
+        # Relative to the pane's directory when it is beneath it, ~-shortened
+        # otherwise: outside the pane, the home prefix is the part you already
+        # know and the rest is the part you are reading.
+        case "$abs" in
+          "$base"/*) display="${abs#"$base"/}" ;;
+          "$HOME"/*) display="~/${abs#"$HOME"/}" ;;
+          *)         display="$abs" ;;
+        esac
+        [ -z "${line:-}" ] || display="$display:$line"
+
+        printf '%s\t%s\t%s\n' "$display" "$abs" "${line:-}"
+      done \
+    | awk -F'\t' '!seen[$2 "\t" $3]++'
+}
+
 # --------------------------------------------------------------- the walk ---
+#
+# The fallback set, reached by ctrl-a and ctrl-w rather than by pressing the key.
+# Unchanged from when it was the default, and its tests with it.
 #
 # `find`, not `fd`, per ADR 0003 — and measured on this workload rather than
 # taken on reputation. fd at its defaults is several times faster, but its
@@ -77,10 +213,11 @@ list() { # <root>...
 
 # ------------------------------------------------------------------- roots ---
 #
-# Two sets, because they cost an order of magnitude apart. The default is what
-# the key does and is effectively free; the wide one is 2.2s and is reached only
-# by asking for it. All of $HOME was measured and rejected at 32s and 15,234
-# files — neither responsive nor a list anyone can read.
+# Two sets, because they cost an order of magnitude apart. The near one is 1s and
+# sits on ctrl-a; the wide one is 2.2s and is reached by ctrl-w. All of $HOME was
+# measured and rejected as a default at 32s and 15,234 files — neither responsive
+# nor a list anyone can read — which is why the wide set is declared rather than
+# assumed.
 
 default_roots() { # <pane dir>
   local dir="$1" top
@@ -113,12 +250,14 @@ wide_roots() {
 # -------------------------------------------------------------------- main ---
 
 case "${1:-}" in
-  --list) shift; list "$@"; exit 0 ;;
-  --list-wide) wide_roots | tr '\n' '\0' | xargs -0 "$0" --list; exit 0 ;;
+  --extract)      shift; extract "${1:-$PWD}"; exit 0 ;;
+  --list)         shift; list "$@"; exit 0 ;;
+  --list-default) shift; default_roots "${1:-$PWD}" | tr '\n' '\0' | xargs -0 "$0" --list; exit 0 ;;
+  --list-wide)    wide_roots | tr '\n' '\0' | xargs -0 "$0" --list; exit 0 ;;
 esac
 
 pane="${1:-}"
-[ -n "$pane" ] || { echo "usage: tmux-open-md <pane-id> | --list <root>..." >&2; exit 2; }
+[ -n "$pane" ] || { echo "usage: tmux-open-md <pane-id> | --extract <dir> | --list <root>..." >&2; exit 2; }
 
 # The shared popup plumbing. `$0` is the symlink stow made, whose directory holds
 # the library symlink too, so this resolves the same whether it is run from the
@@ -137,47 +276,95 @@ if ! dir="$(picker_pane_dir "$pane")"; then
 fi
 picker_log pane_dir "$dir"
 
-# ONE ROOT PER LINE INTO AN ARRAY, never an unquoted command substitution. A
-# pane directory containing a space — `~/Documents/My Project` — split into two
-# roots, each of which was then resolved against the popup's own working
-# directory, so the picker quietly listed whatever matched there instead of the
-# folder you were standing in.
-#
-# The `+` expansion guards the empty case: under `set -u`, "${roots[@]}" on an
-# empty array is an unbound-variable error in bash 3.2, which is what macOS ships.
-roots=()
-while IFS= read -r root; do
-  [ -n "$root" ] && roots+=("$root")
-done < <(default_roots "$dir")
-picker_log roots "${roots[*]-none}"
-candidates_out="$(list ${roots[@]+"${roots[@]}"})"
-picker_log candidates "count=$(printf '%s' "$candidates_out" | grep -c . || true)"
+# -J joins wrapped lines, so a path broken across the pane width survives as one
+# string. No -e: escape sequences would otherwise land in the middle of a match.
+if ! raw="$(tmux capture-pane -p -J -S "-$DEPTH" -t "$pane" 2>&1)"; then
+  picker_fail "cannot read pane $pane
+$raw"
+fi
 
+candidates_out="$(printf '%s\n' "$raw" | extract "$dir")"
+picker_log candidates "count=$(printf '%s' "$candidates_out" | grep -c . || true) from=$(printf '%s' "$raw" | grep -c . || true) lines"
+
+# A PANE THAT NAMED NOTHING FALLS BACK TO THE DISK rather than dead-ending. The
+# fallbacks live on keys INSIDE fzf, so an empty list would put them out of
+# reach at precisely the moment they are wanted — and the near roots are the
+# right answer exactly then, which is the one moment showing them is not the
+# noise this key was rewritten to remove.
+#
+# NOT an empty picker, which was tried. fzf with nothing in it blocks forever
+# when there is no terminal to pick with, and a picker that can hang is worse
+# than one that prints: it took the binding test down for ten minutes, and that
+# test exists because silent popup deaths are this feature's recurring bug.
+# Reaching fzf at all has to stay conditional on having something to show.
+source=pane
 if [ -z "$candidates_out" ]; then
-  picker_log empty "no markdown under the default roots"
-  echo "no markdown in this folder or the temp directory"
+  picker_log empty "nothing named in the last $DEPTH lines; falling back to the near roots"
+  candidates_out="$(default_roots "$dir" | tr '\n' '\0' | xargs -0 "$0" --list)" || true
+  source=disk
+fi
+
+# Nothing in the pane AND nothing on disk. Print and hold, which is the rule the
+# binding test pins: a picker whose list is empty is an
+# ordinary Tuesday, and the script that dies on it takes the popup with it.
+if [ -z "$candidates_out" ]; then
+  picker_log empty "no markdown on disk either"
+  echo "no markdown named in this pane, and none in this folder or the temp directory"
   picker_hold
   exit 0
 fi
 
+if [ "$source" = disk ]; then
+  prompt='disk > '
+  header="nothing named in this pane's last $DEPTH lines — showing files on disk · ctrl-y copies · ctrl-w: everywhere"
+else
+  prompt='history > '
+  header="enter opens in nvim · ctrl-y copies the path · ctrl-a: files on disk · ctrl-w: everywhere"
+fi
+
+# %q because a pane directory containing a space would otherwise arrive at fzf's
+# reload as two arguments, and the walk would quietly list whatever matched in
+# the popup's own working directory instead.
+self="$(printf '%q' "$0")"
+reload_near="$self --list-default $(printf '%q' "$dir")"
+
 set +e
-selection="$(printf '%s\n' "$candidates_out" \
+selection="$(printf '%s' "${candidates_out:+$candidates_out
+}" \
   | fzf --delimiter="$(printf '\t')" --with-nth=1 \
-        --reverse --height=100% \
-        --prompt='here > ' \
-        --header='enter opens in nvim in a new window · ctrl-a searches everywhere' \
+        --expect=ctrl-y --reverse --height=100% \
+        --prompt="$prompt" \
+        --header="$header" \
         --preview="$(picker_preview_command '{2}')" --preview-window='right,55%,border-left' \
-        --bind="ctrl-a:change-prompt(everywhere > )+reload($0 --list-wide)")"
+        --bind="ctrl-a:change-prompt(disk > )+reload($reload_near)" \
+        --bind="ctrl-w:change-prompt(everywhere > )+reload($self --list-wide)")"
 picked=$?
 set -e
 picker_log picker "exit=$picked"
 picker_triage_fzf "$picked"
 
-file="$(printf '%s' "$selection" | cut -f2)"
+# --expect makes fzf print the pressed key on its own first line, so the chosen
+# record is the SECOND. Every record carries three columns whether or not the
+# third is filled, so this parse is the same for both sources.
+key="$(printf '%s\n' "$selection" | sed -n '1p')"
+chosen="$(printf '%s\n' "$selection" | sed -n '2p')"
+[ -n "$chosen" ] || exit 0
+
+file="$(printf '%s' "$chosen" | cut -f2)"
+line="$(printf '%s' "$chosen" | cut -f3)"
 [ -n "$file" ] || exit 0
 
-picker_log opening "$file"
-if ! out="$(tmux-edit -t "$pane" "$file" 2>&1)"; then
+# The two verbs are ALTERNATIVES: copying must not also open. The path only,
+# never path:line — a line reference is for an editor, and what gets pasted
+# into a message or another shell is the file.
+if [ "$key" = "ctrl-y" ]; then
+  picker_log copied "$file"
+  picker_copy_path "$file"
+  exit 0
+fi
+
+picker_log opening "$file${line:+:$line}"
+if ! out="$(tmux-edit -t "$pane" "$file" ${line:+"$line"} 2>&1)"; then
   picker_fail "could not open $file
 $out"
 fi

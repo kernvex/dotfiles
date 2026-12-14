@@ -1,15 +1,26 @@
 #!/usr/bin/env bash
-# Tests for tmux-open-md's candidate list — the pure seam.
+# Tests for tmux-open-md's candidate list — the two pure seams.
 #
 #   ./test-tmux-open-md     exit 0 = pass
 #
-# Roots in, candidate list out. No tmux, no fzf, no editor: every case builds a
-# fixture tree in a temp directory with mtimes it sets itself, so the ordering is
-# asserted against times the test chose rather than against whatever the machine
-# happens to have on disk.
+# TWO SOURCES, ONE PICKER. --extract takes the pane's text on stdin and is what
+# prefix+m actually does; --list takes roots and walks the disk, which is where
+# ctrl-a and ctrl-w go. Both are covered here because the fallback is still a
+# thing the key can reach, and a fallback nobody tests is a fallback that has
+# quietly stopped working.
 #
-# Each line is  <display>\t<absolute path>  — the picker shows the first column
-# and opens the second.
+# No tmux, no fzf, no editor. Every case builds its own fixture tree in a temp
+# directory — and sets its own mtimes for the walk — so ordering is asserted
+# against times the test chose rather than whatever the machine has on disk.
+#
+# Each line is  <display>\t<absolute path>\t<line>  — the picker shows the first
+# column, opens the second, and jumps to the third. --list emits only the first
+# two; `cut -f3` on a two-column line is empty, which is what lets one picker eat
+# from both.
+#
+# A NOTE ON HANGS. Nothing here may reach fzf: an unrecognised argument used to
+# fall through to the main path, which opened the picker and blocked the suite
+# forever. If this file ever stops terminating, that is the first thing to check.
 set -uo pipefail
 
 HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -199,6 +210,146 @@ same "with no roots file the widened set falls back to the home directory" \
   "wide-b/beta.md
 wide-a/alpha.md" \
   "$(TMUX_OPEN_MD_ROOTS="$ROOT/no-such-file" HOME="$ROOT" "$SUT" --list-wide 2>/dev/null | cut -f1 | grep -E 'alpha|beta')"
+
+
+# --------------------------------------------------------------------------
+# THE PANE SEAM: text in, candidates out.
+#
+# What prefix+m actually does now. The walk above is no longer the answer to
+# "which markdown do I want" — it answers "what changed on disk", which is a
+# different question and was the wrong one: standing in a repo with a busy
+# $TMPDIR, the list was other people's temp files sorted by mtime.
+#
+# The seam: stdin is what the pane printed, the argument is the directory
+# relative paths resolve against, and EXISTENCE IS THE FILTER. Three columns out — <display>\t<abspath>\t<line> — one more than
+# --list, so a mention carrying `:12` can open at line 12. The extra column is
+# empty for --list, and `cut -f3` on a two-column line is empty too, which is
+# why the two sources can feed the same picker.
+# --------------------------------------------------------------------------
+
+# Fixtures for this seam are separate from the walk's, so mtimes above stay
+# irrelevant here: nothing below sorts by time.
+mkdir -p "$ROOT/pane/docs" "$ROOT/pane/adir.md" "$ROOT/outside"
+printf 'x\n' > "$ROOT/pane/README.md"
+printf 'x\n' > "$ROOT/pane/docs/guide.md"
+printf 'x\n' > "$ROOT/pane/a note.md"
+printf 'x\n' > "$ROOT/pane/notes.txt"
+printf 'x\n' > "$ROOT/pane/thing.mdx"
+printf 'x\n' > "$ROOT/outside/away.md"
+
+# <text> -> the display column
+disp() { printf '%s\n' "$1" | HOME="$ROOT" "$SUT" --extract "$ROOT/pane" 2>/dev/null | cut -f1; }
+# <text> -> the whole record, tabs shown as | so a failure is readable
+rec()  { printf '%s\n' "$1" | HOME="$ROOT" "$SUT" --extract "$ROOT/pane" 2>/dev/null | tr '\t' '|'; }
+
+same "a markdown file named in the text is found" \
+  "README.md" \
+  "$(disp 'see README.md for the rules')"
+
+same "a path relative to the pane directory keeps its subdirectory" \
+  "docs/guide.md" \
+  "$(disp '  modified:   docs/guide.md')"
+
+same "an absolute path inside the pane directory is shown relative to it" \
+  "README.md" \
+  "$(disp "opening $ROOT/pane/README.md now")"
+
+# Outside the pane's directory the home prefix is the part you already know.
+same "a path outside the pane directory is shown ~-shortened" \
+  "~/outside/away.md" \
+  "$(disp "wrote ~/outside/away.md")"
+
+# EXISTENCE IS THE FILTER, and this is the case that proves it: the token is
+# perfectly path-shaped and the file simply is not there.
+same "a markdown path that does not exist is dropped" \
+  "" \
+  "$(disp 'see docs/nonexistent.md for details')"
+
+# -f and not -e. A directory is not something to open in an editor, and a
+# directory whose name ends in .md is not a stretch — Obsidian and Hugo both
+# produce them.
+same "a directory whose name ends in .md is dropped" \
+  "" \
+  "$(disp 'cd adir.md && ls')"
+
+same "a non-markdown file that exists is not offered" \
+  "" \
+  "$(disp 'wrote notes.txt just now')"
+
+# .mdx is a different format that nvim opens differently, and more to the point
+# the suffix test must anchor: a `.md` check that is not anchored matches it.
+same "a .mdx file is not treated as markdown" \
+  "" \
+  "$(disp 'built thing.mdx from source')"
+
+# A line number in the text is worth carrying: tmux-edit already takes one.
+same "a trailing line number is split off and carried" \
+  "README.md:12|$ROOT/pane/README.md|12" \
+  "$(rec 'README.md:12 is where it broke')"
+
+same "a line:column suffix yields the line" \
+  "README.md:12|$ROOT/pane/README.md|12" \
+  "$(rec 'README.md:12:8: error: unexpected token')"
+
+# Compiler and git output end the whole thing with punctuation, and the name
+# is not that.
+same "trailing sentence punctuation is not part of the name" \
+  "README.md" \
+  "$(disp 'the rules live in README.md.')"
+
+# The only form in which a name containing spaces can be recognised without
+# guessing where it ends. This is why the columns are tab-separated.
+same "a quoted filename containing spaces stays one candidate" \
+  "a note.md" \
+  "$(disp 'wrote "a note.md" to disk')"
+
+# ORDER IS MOST-RECENT-FIRST, which for a pane means last-printed-first. The
+# path you are reacting to is the one that just scrolled past; it is emphatically
+# not the one with the newest mtime, which is the question the walk answers.
+same "the most recently printed path comes first" \
+  "README.md
+docs/guide.md" \
+  "$(disp 'first we touched docs/guide.md
+then we touched README.md')"
+
+same "a path printed twice is offered once" \
+  "README.md" \
+  "$(disp 'README.md
+README.md')"
+
+# Empty in, empty out, exit 0 — the walk's rule, unchanged. A pane with nothing
+# in it is an ordinary Tuesday.
+out="$(printf '' | "$SUT" --extract "$ROOT/pane" 2>&1)"; rc=$?
+if [ -z "$out" ] && [ "$rc" -eq 0 ]; then ok
+else bad "empty input prints nothing and exits 0" "exit $rc, output [$out]"; fi
+
+out="$(printf 'nothing path-shaped here at all\n' | "$SUT" --extract "$ROOT/pane" 2>&1)"; rc=$?
+if [ -z "$out" ] && [ "$rc" -eq 0 ]; then ok
+else bad "text with no paths prints nothing and exits 0" "exit $rc, output [$out]"; fi
+
+out="$(printf 'README.md\n' | "$SUT" --extract "$ROOT/no-such-dir" 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ]; then ok
+else bad "a base directory that does not exist still exits 0" "exit $rc, output [$out]"; fi
+
+# THE SPEED OF THE THING IS A CORRECTNESS PROPERTY HERE, because this runs inside
+# a popup that shows nothing until it returns. The extractor this one replaced
+# forked two seds per token and took 3.9s on exactly this input — which does not
+# read as slow from the keyboard, it reads as a key that does nothing, and it is
+# why the sibling picker looked broken. Measured at ~0.01s; the bound is loose
+# enough to survive a loaded machine and tight enough that fork-per-token can
+# never come back unnoticed.
+: > "$ROOT/bulk.txt"
+for i in $(seq 1 100); do
+  printf 'modified: docs/guide.md and README.md:%d and notes.txt\n' "$i" >> "$ROOT/bulk.txt"
+  printf 'error in ~/outside/away.md, see "a note.md" (line %d)\n' "$i" >> "$ROOT/bulk.txt"
+  printf 'ordinary output line %d carrying no paths whatsoever\n' "$i" >> "$ROOT/bulk.txt"
+done
+started="$(date +%s)"
+HOME="$ROOT" "$SUT" --extract "$ROOT/pane" < "$ROOT/bulk.txt" >/dev/null 2>&1
+elapsed=$(( $(date +%s) - started ))
+if [ "$elapsed" -lt 3 ]; then ok
+else bad "300 lines of scrollback are extracted in under 3 seconds" \
+         "took ${elapsed}s — the popup is blank for all of it"; fi
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

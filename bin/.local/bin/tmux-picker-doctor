@@ -62,7 +62,7 @@ say
 # half-written file during an edit is exactly this, and it is invisible to every
 # other guard in this feature.
 say "scripts in $BIN"
-for f in tmux-open-md tmux-open-path tmux-edit tmux-picker-lib.sh; do
+for f in tmux-open-md tmux-edit tmux-picker-lib.sh; do
   path="$BIN/$f"
   if [ ! -e "$path" ]; then bad "$f is missing"; continue; fi
   if [ "$f" != "tmux-picker-lib.sh" ] && [ ! -x "$path" ]; then bad "$f is not executable"; continue; fi
@@ -84,12 +84,12 @@ if [ ! -r "$CONF" ]; then
   bad "cannot read $CONF"
 elif [ -z "${TMUX:-}" ] && ! tmux has-session 2>/dev/null; then
   note "no tmux server to compare against; checked the file only"
-  for key in m g; do
+  for key in m; do
     if grep -qE "^bind $key run-shell" "$CONF"; then good "prefix+$key is bound in the conf"
     else bad "prefix+$key is not bound in $CONF"; fi
   done
 else
-  for key in m g; do
+  for key in m; do
     live="$(tmux list-keys -T prefix 2>/dev/null | grep -E "^bind-key[[:space:]]+-T prefix[[:space:]]+$key[[:space:]]" || true)"
     if [ -z "$live" ]; then
       bad "prefix+$key is not bound in the running server"

@@ -35,7 +35,7 @@ if [ "$rc" -eq 0 ]; then ok
 else bad "a healthy setup reports success" "exit $rc, output:
 $out"; fi
 
-for want in tmux fzf tmux-open-md tmux-open-path tmux-edit tmux-picker-lib; do
+for want in tmux fzf tmux-open-md tmux-edit tmux-picker-lib; do
   if printf '%s' "$out" | grep -q "$want"; then ok
   else bad "the report mentions $want" "output:
 $out"; fi
@@ -45,15 +45,15 @@ done
 # before line one, so nothing inside it can report anything — only something
 # outside it can, which is this.
 mkdir -p "$WORK/broken"
-for f in tmux-open-md tmux-open-path tmux-edit tmux-picker-lib.sh; do
+for f in tmux-open-md tmux-edit tmux-picker-lib.sh; do
   cp "$HERE/$f" "$WORK/broken/$f"
 done
-printf '\nif\n' >> "$WORK/broken/tmux-open-path"
+printf '\nif\n' >> "$WORK/broken/tmux-open-md"
 out="$("$SUT" --bin "$WORK/broken" --conf "$CONF" --dir "$WORK/probe" 2>&1)"; rc=$?
 if [ "$rc" -ne 0 ]; then ok
 else bad "a script that will not parse is a failure" "exit $rc, output:
 $out"; fi
-if printf '%s' "$out" | grep -q 'tmux-open-path'; then ok
+if printf '%s' "$out" | grep -q 'tmux-open-md'; then ok
 else bad "the report names the script that will not parse" "output:
 $out"; fi
 
@@ -78,7 +78,7 @@ $out"; fi
 # fix something that was never broken. Checking only for a non-zero exit passed
 # against a version that had stopped looking at the running server at all, and
 # was grumbling about the flag instead.
-T unbind-key -T prefix g
+T unbind-key -T prefix m
 out="$("$SUT" --bin "$HERE" --conf "$CONF" --dir "$WORK/probe" 2>&1)"; rc=$?
 if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'not bound in the running server'; then ok
 else bad "a binding missing from the running server is reported as missing" "exit $rc, output:

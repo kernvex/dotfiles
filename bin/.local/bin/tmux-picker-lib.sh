@@ -1,11 +1,14 @@
 # tmux-picker-lib.sh — the plumbing shared by the popup pickers.
 #
-# Sourced, not executed. tmux-open-md and tmux-open-path both open a popup, both
-# resolve a pane's directory, both hold the box open to say something, and both
-# have to tell "the user pressed Escape" apart from "the picker broke". Those
-# four things were written out twice, in the same change that extracted tmux-edit
-# so that the two keys could not drift — which is the argument for extracting
-# these too.
+# Sourced, not executed. It was extracted when two pickers shared these four
+# things — opening a popup, resolving a pane's directory, holding the box open to
+# say something, and telling "the user pressed Escape" apart from "the picker
+# broke" — so that the two keys could not drift.
+#
+# prefix+g has since been removed and tmux-open-md is the only caller left. This
+# stays a library rather than being folded back in: tmux-open-url is the obvious
+# next caller (see below), and the plumbing here is the accumulated answer to
+# four separate outages, which is not knowledge to inline and lose.
 #
 # tmux-open-url deliberately does NOT source this. Its clipboard path has no test
 # and it was repaired recently; converging it is worth doing once that path is
@@ -73,6 +76,22 @@ picker_pane_dir() { # <pane-id>  ->  prints the directory, or fails with a messa
     return 1
   fi
   printf '%s' "$dir"
+}
+
+# COPYING RATHER THAN OPENING, the alternative verb the picker offers on ctrl-y.
+#
+# Back to one caller after prefix+g was removed, and left here anyway: this is
+# the natural home for it, and inlining it would only have to be undone when
+# tmux-open-url converges. tmux-open-url still keeps its own copy for the reason
+# above — no test on its clipboard path.
+#
+# `tmux set-buffer` is the fallback rather than an error: on a machine without
+# pbcopy the path still lands somewhere it can be pasted from, which is the whole
+# request. The absolute path, always — a copied path that only means something in
+# one directory is not worth pasting anywhere.
+picker_copy_path() { # <path>
+  if command -v pbcopy >/dev/null 2>&1; then printf '%s' "$1" | pbcopy
+  else tmux set-buffer -- "$1"; fi
 }
 
 # `bat` where it exists, `head` otherwise. This is fzf integration — the

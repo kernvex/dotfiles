@@ -1,5 +1,8 @@
 # Two file pickers: markdown on disk, and paths on screen
 
+> **Superseded in part.** The markdown picker no longer reads the disk (ADR 0012), and the
+> path picker was removed entirely on 2026-08-20. See the amendments at the end.
+
 Status: ready-for-agent
 
 Two sibling keys, specified together because they share an editor and must not
@@ -342,3 +345,76 @@ One ordering rule differs between the two keys, and the difference is deliberate
 rather than an oversight: `prefix + m` sorts by modification time, `prefix + g` by
 position in the pane. They answer different questions — what I recently changed,
 against what I just saw — and giving them one rule would make one of them wrong.
+
+## Amendment, 2026-08-19 (after using it) — the markdown picker changed its source
+
+Everything below the title of this spec described `prefix+m` as a **filesystem walk sorted by
+mtime**. Used in anger the same day it shipped, that turned out to answer the wrong question,
+and the key now reads the **pane** instead. ADR 0012 carries the decision; this records what
+the spec got wrong so the two do not disagree.
+
+**What happened.** Pressing `prefix+m` in this repo listed 160 candidates, the top twenty of
+them markdown from an unrelated vault under `$TMPDIR` that the person at the keyboard had never
+opened. Nothing was broken — `$TMPDIR` is a declared root, an agent had just written those
+files, and mtime put them first. The list was a correct answer to "what changed on disk", which
+is not the question `prefix+m` is pressed to ask.
+
+**What it does now.** The last 300 lines of the pane the key was pressed in, tokens ending in
+`.md`, resolved against that pane's directory, kept only if the file exists, ordered
+last-printed-first. The walk survives as a fallback on `ctrl-a` (repo + `$TMPDIR`) and `ctrl-w`
+(declared roots), with its code and its eleven tests untouched.
+
+**Consequences for the stories above.** The stories about mtime ordering, the two root sets and
+the widened search now describe the *fallback*, not the default. They are still true of the
+`--list` seam and still tested; they are simply no longer what the key does first.
+
+**A new seam.** `--extract <dir>` takes pane text on stdin and prints candidates, mirroring
+`tmux-open-path --extract`. Output grew a third column, `<display>\t<path>\t<line>`, so a
+mention carrying `:12` opens at line 12; `--list` still emits two, and `cut -f3` on a
+two-column line is empty, which is how one picker eats from both sources.
+
+**Speed became a correctness requirement, which this spec did not anticipate.** The extractor
+had to be written as a single `awk` pass rather than reusing `tmux-open-path`'s, which forks
+two `sed`s per token: 3.9s versus 0.01s on 300 lines. Inside a popup that shows nothing until
+it returns, four seconds does not read as slow, it reads as a key that does nothing. The suite
+now pins a timing bound.
+
+**Two things measured during implementation that contradict guesses made here.**
+
+- The "print and hold when the list is empty" rule cannot simply be replaced by "open the
+  picker anyway so the fallback keys stay reachable". **fzf with an empty list blocks forever
+  when there is no terminal**, which hung the binding suite for ten minutes. An empty pane now
+  falls back to the near roots, and only prints when the disk is empty too.
+- `prefix+g` is unchanged and out of scope. Its slowness is the same fork-per-token extractor,
+  and the picker log shows a run that found ten candidates in fifteen seconds and ended in
+  exit 130 — a user pressing Escape on a blank popup, not a recogniser that failed.
+
+**Later the same day: `ctrl-y` on the markdown key.** `prefix+g` and `prefix+u` both offered
+copy-instead-of-open from the start and `prefix+m` did not — a gap invisible until someone
+reaches for the one key that lacks it. It copies the absolute path, never `path:line`: a line
+reference is for an editor, and what gets pasted into a message or another shell is the file.
+
+That gave the two-line clipboard helper its second caller, so it moved into
+`tmux-picker-lib.sh` as `picker_copy_path`. `tmux-open-url` still keeps its own copy for the
+reason already recorded there — its clipboard path has no test and it was repaired recently —
+so this converges two of the three, not all of them.
+
+## Amendment, 2026-08-20 — `prefix+g` is removed
+
+Half of this spec described a picker that no longer exists. `tmux-open-path`, its 29 tests, its
+binding and its comment block are deleted; the stow symlink is removed.
+
+It was not removed for being wrong. It found real paths — the picker log shows a run returning
+ten candidates — but it took fifteen seconds to do it, because its recogniser forks two `sed`s
+per token. The markdown picker's single-`awk` extractor could have been pointed at it in about
+twenty lines. That was offered and declined: a key you have already learned not to press is
+worth less than the keymap slot.
+
+**What "remove a binding" actually reached.** Three suites shared by both keys had cases pruned
+(`test-tmux-picker-bindings`, `test-tmux-pickers-e2e`, `test-tmux-picker-doctor`), and
+`tmux-picker-doctor` itself swept the script for syntax errors. The `ctrl-y` end-to-end case was
+repointed at `prefix+m` instead of deleted, since that key had grown the same verb hours earlier.
+
+**Still standing from this spec:** `tmux-edit`, `tmux-picker-lib.sh`, the popup-and-log plumbing,
+the doctor, and every decision about how a picker must never die silently. Those were written
+for two keys and are load-bearing for one.

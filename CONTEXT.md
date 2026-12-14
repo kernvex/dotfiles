@@ -194,6 +194,26 @@ details, no decisions (those live in `docs/adr/`).
   window's signature. What keeps a slot honest when you open a window from Chrome's own
   profile menu rather than by pressing the key.
 
+## Picker terms
+
+- **Mention** — a file path that appears in a pane's *output*, as opposed to one that exists
+  on disk. What the pickers hunt: the thing you are reacting to is the thing that just
+  printed. A mention is not a file until it survives the existence filter.
+
+- **Reading window** — how far back a picker reads a pane, in lines, independent of how much
+  scrollback the pane holds. 300 for markdown against a 200,000-line history. It is a claim
+  about attention rather than about storage: a name from four thousand lines ago is not one
+  you are reacting to.
+
+- **Existence filter** — resolving every candidate and dropping it unless it is a regular file
+  that is really there. What lets the recognisers be generous: almost any word can look like a
+  path, so tuning patterns to avoid false positives would miss the real ones. Regular file and
+  not merely present, since a directory is not something to open in an editor.
+
+- **Fallback set** — the candidates a picker offers when the pane has none, or when you ask
+  for them by key: the near set (the repo plus the temp directory) and the wide set (the
+  declared document roots). Reached deliberately, never the default answer.
+
 ## Copy mode terms
 
 - **Gutter** — the column of line numbers tmux can draw down the left of a pane while

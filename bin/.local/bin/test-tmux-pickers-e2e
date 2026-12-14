@@ -82,23 +82,6 @@ else bad "Enter leaves the markdown picker cleanly" "rc=$(cat "$RC" 2>/dev/null 
 if until_ok 10 test -n "$(opened "$FIX/notes.md")"; then ok
 else bad "Enter opens the chosen markdown file" "windows: [$(T list-windows -a -F '#{window_name}=#{@edit_file}' | tr '\n' '|')]"; fi
 
-# --------------------------------------------------------------------------
-# The path picker: the line number from the pane's text has to survive to here.
-# --------------------------------------------------------------------------
-if start_picker tmux-open-path; then ok
-else bad "the path picker renders" "pane: [$(T capture-pane -p -t "$RUN" | head -3 | tr '\n' '|')]"; fi
-
-if shows 'src/main.ts:3'; then ok
-else bad "the path picker offers the path AND the line from the pane" \
-         "pane: [$(T capture-pane -p -t "$RUN" | head -5 | tr '\n' '|')]"; fi
-
-T send-keys -t "$RUN" Enter
-if until_ok 15 finished && [ "$(cat "$RC")" = "0" ]; then ok
-else bad "Enter leaves the path picker cleanly" "rc=$(cat "$RC" 2>/dev/null || echo none), out=[$(cat "$OUT" 2>/dev/null)]"; fi
-
-if until_ok 10 test -n "$(opened "$FIX/src/main.ts")"; then ok
-else bad "Enter opens the file the pane named" "windows: [$(T list-windows -a -F '#{window_name}=#{@edit_file}' | tr '\n' '|')]"; fi
-
 # The trail a successful run leaves. This is what gets read when someone reports
 # that a key "did nothing" — so a run that works has to be as legible afterwards
 # as one that fails, or the log only ever shows half the story.
@@ -112,10 +95,10 @@ done
 # ctrl-y copies rather than opens.
 # --------------------------------------------------------------------------
 rm -f "$WORK/clipboard"
-if start_picker tmux-open-path; then
+if start_picker tmux-open-md; then
   T send-keys -t "$RUN" C-y
   until_ok 15 finished
-  if [ "$(cat "$WORK/clipboard" 2>/dev/null)" = "$FIX/src/main.ts" ]; then ok
+  if [ "$(cat "$WORK/clipboard" 2>/dev/null)" = "$FIX/notes.md" ]; then ok
   else bad "ctrl-y copies the absolute path" "clipboard: [$(cat "$WORK/clipboard" 2>/dev/null)]"; fi
 else
   bad "ctrl-y copies the absolute path" "the picker never rendered"

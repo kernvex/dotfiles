@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
-# Tests for what prefix+m and prefix+g hand their pickers.
+# Tests for what prefix+m hands its picker.
 #
 #   ./test-tmux-picker-bindings     exit 0 = pass
 #
-# One file for both keys rather than one per key (the spec named two): the
-# harness is the whole content, the cases differ only in which key and which
-# script, and three near-identical copies of a pty-and-scratch-server rig would
-# rot at different rates. test-tmux-open-url-binding stays separate because it
-# already exists and covers the key this pattern was learned on.
+# This covered two keys until prefix+g was removed; the plural in the filename is
+# the leftover, kept because the rig is general and the next picker bound here
+# should reuse it rather than grow a third copy of a pty-and-scratch-server
+# harness. test-tmux-open-url-binding stays separate because it already exists
+# and covers the key this pattern was learned on.
 #
 # THE BUG THESE EXIST FOR: `display-popup` does NOT expand `#{...}` in its
 # shell-command. Bound directly, a picker is handed the eleven literal characters
 # `#{pane_id}`, the capture fails, and the popup opens and shuts — which is what
-# pressing the key looks like: nothing. Both new keys could reintroduce it
-# verbatim, so both are checked.
+# pressing the key looks like: nothing.
 #
 # HOW IT IS DRIVEN: a scratch server on its own socket sources this checkout's
 # tmux.conf; a client is attached through a pty, because a popup without a client
@@ -39,7 +38,7 @@ CMDFILE="$WORK/bound.tmux"
 mkdir -p "$FAKE_HOME/.local/bin"
 ln -s "$HOME/.tmux" "$FAKE_HOME/.tmux" 2>/dev/null
 
-for prog in tmux-open-md tmux-open-path; do
+for prog in tmux-open-md; do
   cat > "$FAKE_HOME/.local/bin/$prog" <<STUBEOF
 #!/bin/sh
 # Records baked in, not passed through the environment: the popup is spawned by
@@ -134,7 +133,6 @@ check_key() { # <key> <what it opens>
 }
 
 check_key m "markdown"
-check_key g "path"
 
 # It must FOLLOW the active pane. A binding resolving to "the session" or "the
 # first pane" passes everything above with one pane on screen and is wrong the
@@ -143,7 +141,7 @@ FIRST="$(T list-panes -t s1 -F '#{pane_id}' -f '#{pane_active}')"
 T split-window -t s1 -d 'sleep 600' >/dev/null 2>&1
 SECOND="$(T list-panes -t s1 -F '#{pane_id}' | grep -v "^$FIRST$" | head -1)"
 T select-pane -t "$SECOND"
-for key in m g; do
+for key in m; do
   if press "$key"; then
     received="$(cat "$GOT")"
     if [ "$received" = "$SECOND" ]; then ok
@@ -174,17 +172,11 @@ out="$(TMPDIR="$EMPTY" TMUX_OPEN_MD_ROOTS="$EMPTY/none" "$HERE/tmux-open-md" "$P
 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -qi 'no markdown'; then ok
 else bad "the markdown picker says when there is nothing to show" "exit $rc, output [$out]"; fi
 
-out="$("$HERE/tmux-open-path" "$PANE" 2>&1 </dev/null)"; rc=$?
-if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -qi 'no file paths'; then ok
-else bad "the path picker says when there is nothing to show" "exit $rc, output [$out]"; fi
 
 out="$("$HERE/tmux-open-md" '#{pane_id}' 2>&1 </dev/null)"; rc=$?
 if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'cannot read pane'; then ok
 else bad "the markdown picker reports an unreadable pane" "exit $rc, output [$out]"; fi
 
-out="$("$HERE/tmux-open-path" '#{pane_id}' 2>&1 </dev/null)"; rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'cannot read pane'; then ok
-else bad "the path picker reports an unreadable pane" "exit $rc, output [$out]"; fi
 
 # --------------------------------------------------------------------------
 # END TO END, which is the only place the wiring between a picker and tmux-edit
@@ -209,17 +201,6 @@ if until_ok 8 test -n "$(win_for "$FIX/notes.md")"; then ok
 else bad "choosing a markdown file opens it" \
          "no window carries it; windows are [$(T list-windows -a -F '#{window_name}=#{@edit_file}' | tr '\n' '|')]"; fi
 
-# A pane with a path printed in it, which is the whole input to prefix+g.
-# The pane id comes straight from new-window. Searching for it by directory
-# picks the wrong one: the markdown case above has already opened a window whose
-# directory is this same fixture, so "the last pane in this fixture" is an editor
-# window rather than the one with the output in it.
-PATHPANE="$(T new-window -t pick -d -P -F '#{pane_id}' -c "$FIX" "printf 'ERROR in src/main.ts:4\n'; sleep 600")"
-sleep 0.6
-PATH="$STUBS:$PATH" "$HERE/tmux-open-path" "$PATHPANE" >/dev/null 2>&1 </dev/null
-if until_ok 8 test -n "$(win_for "$FIX/src/main.ts")"; then ok
-else bad "choosing a path from the pane opens it" \
-         "no window carries it; windows are [$(T list-windows -a -F '#{window_name}=#{@edit_file}' | tr '\n' '|')]"; fi
 
 # A PANE DIRECTORY CONTAINING A SPACE. The roots were being passed as an
 # unquoted command substitution, so "My Project" became two roots — each then
@@ -248,16 +229,20 @@ cat > "$CLIP"
 STUBEOF
 chmod +x "$STUBS/pbcopy"
 
-COPYPANE="$(T new-window -t pick -d -P -F '#{pane_id}' -c "$FIX" "printf 'ERROR in src/main.ts:4\n'; sleep 600")"
+# The candidate has to be found in the PANE's text first, so the fixture pane
+# prints the name rather than merely sitting in the directory.
+MDCOPYPANE="$(T new-window -t pick -d -P -F '#{pane_id}' -c "$FIX" "printf 'see notes.md for the rules\n'; sleep 600")"
 sleep 0.6
-FZF_STUB_KEY="ctrl-y" PATH="$STUBS:$PATH" "$HERE/tmux-open-path" "$COPYPANE" >/dev/null 2>&1 </dev/null
-if [ "$(cat "$CLIP" 2>/dev/null)" = "$FIX/src/main.ts" ]; then ok
-else bad "ctrl-y copies the absolute path" \
-         "clipboard holds [$(cat "$CLIP" 2>/dev/null)], wanted [$FIX/src/main.ts]"; fi
+FZF_STUB_KEY="ctrl-y" PATH="$STUBS:$PATH" "$HERE/tmux-open-md" "$MDCOPYPANE" >/dev/null 2>&1 </dev/null
+if [ "$(cat "$CLIP" 2>/dev/null)" = "$FIX/notes.md" ]; then ok
+else bad "ctrl-y copies the markdown path too" \
+         "clipboard holds [$(cat "$CLIP" 2>/dev/null)], wanted [$FIX/notes.md]"; fi
 
-# And copying must not also open it — the two verbs are alternatives.
-if [ -z "$(T list-windows -a -F '#{window_id} #{@edit_file}' | awk -v f="$FIX/src/main.ts" '{ sp=index($0," "); if (substr($0,sp+1)==f) print $1 }' | sed -n '2p')" ]; then ok
-else bad "ctrl-y copies instead of opening" "a second window was opened for the same file"; fi
+# Same alternative-verbs rule. The markdown picker opens in a new window, so a
+# stray open would leave a second window carrying this file.
+if [ -z "$(T list-windows -a -F '#{window_id} #{@edit_file}' | awk -v f="$FIX/notes.md" '{ sp=index($0," "); if (substr($0,sp+1)==f) print $1 }' | sed -n '2p')" ]; then ok
+else bad "ctrl-y on the markdown picker copies instead of opening" \
+         "a second window was opened for the same file"; fi
 
 # A TEMP DIRECTORY WITH A DOOR THAT DOES NOT OPEN, driven through the whole
 # picker rather than through --list. This is the shape of a real $TMPDIR on
@@ -302,7 +287,7 @@ chmod 755 "$WORK/tmpish/locked"
 # format for "a popup is open" — the behaviour was verified by hand and this is
 # what stops the flag being dropped again.
 # --------------------------------------------------------------------------
-for key in m g; do
+for key in m; do
   bound="$(T list-keys -T prefix | grep -E "^bind-key[[:space:]]+-T prefix[[:space:]]+$key[[:space:]]")"
   case "$bound" in
     *" -EE "*) ok ;;
