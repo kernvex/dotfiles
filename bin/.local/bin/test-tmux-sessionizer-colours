@@ -81,34 +81,53 @@ start_picker() { # stdin: the rule configuration  -> sets RUN, RC, OUT
 }
 listed()   { T capture-pane -p -t "$RUN" 2>/dev/null | grep -q 'study/dirs/Acme-folder'; }
 finished() { [ -s "$RC" ]; }
-quit()     { T send-keys -t "$RUN" Escape; until_ok 10 finished; }
+# EXIT STATUS IS ASSERTED for every way out, changing one's mind included: the
+# popup this runs in reports anything but 0 as an error.
+leave() { # <key>
+  T send-keys -t "$RUN" "$1"
+  if until_ok 10 finished && [ "$(cat "$RC")" = 0 ]; then ok
+  else bad "$1 leaves the picker cleanly" "exit status: [$(cat "$RC" 2>/dev/null || echo none)]"; fi; }
+quit()     { leave Escape; }
 current()  { T list-clients -F '#{client_session}'; }
 on()       { [ "$(current)" = "$1" ]; }
-pointing() { T capture-pane -p -t "$RUN" | grep -v '^ ' | grep -qF "[TMUX] $1"; }
+pointing() { [ "$(pointed)" = "[TMUX] $1" ]; }
 
 # Narrow to one session and wait until the cursor is really on it.
 choose() { # <session> <key>
   T send-keys -t "$RUN" -l "$1"
   until_ok 10 pointing "$1" || return 1
-  T send-keys -t "$RUN" "$2"
-  until_ok 10 finished
+  leave "$2"
 }
 
-# What one candidate is painted with: "<background>/<foreground>", or a word when
-# there is no such pair to give:
+# Three readings of the list as it is drawn.
+#
+# paint: what one candidate is painted with, "<background>/<foreground>", or a
+# word when there is no such pair to give:
 #   plain    the terminal's own colours
 #   mixed    the text is not one pair from end to end
 #   ragged   the background stops short of the end of the row
 #   absent   the picker is not offering it
+# marks: the characters of one candidate that stand out from its first one, by
+# colour or by attribute. With a query typed, that is what was matched.
+# pointed: the candidate under the cursor. fzf draws the same bar beside every
+# row, and only the one it is on gets a background.
+paint()   { drawn paint "$1"; }
+marks()   { drawn marks "$1"; }
+pointed() { drawn pointed ""; }
+
 # `capture-pane -e` writes the escapes tmux itself would send, so the state has to
 # be carried from cell to cell; -N keeps the trailing cells, which is what says
-# the colour runs the whole row.
-paint() { # <candidate text>
-  T capture-pane -e -N -p -t "$RUN" | LC_ALL=C awk -v want="$1" '
+# the colour runs the whole row. Reversed cells are read the way they look.
+drawn() { # <reading> <candidate text>
+  T capture-pane -e -N -p -t "$RUN" | LC_ALL=C awk -v reading="$1" -v want="$2" '
+    function attribute(n, on) { attrs = substr(attrs, 1, n - 1) on substr(attrs, n + 1) }
     function sgr(p,   n, a, i) {
       n = split(p == "" ? "0" : p, a, ";")
       for (i = 1; i <= n; i++) {
-        if (a[i] == 0) { bg = "-"; fg = "-" }
+        if (a[i] == 0) { bg = "-"; fg = "-"; attrs = NONE }
+        else if (a[i] + 0 >= 1 && a[i] + 0 <= 9) attribute(a[i] + 0, 1)
+        else if (a[i] == 22) { attribute(1, 0); attribute(2, 0) }
+        else if (a[i] >= 23 && a[i] <= 29) attribute(a[i] - 20, 0)
         else if (a[i] == 48 || a[i] == 38) {
           code = a[i + 1] == 5 ? "x" a[i + 2] : a[i + 2] "," a[i + 3] "," a[i + 4]
           if (a[i] == 48) bg = code; else fg = code
@@ -120,7 +139,7 @@ paint() { # <candidate text>
         else if ((a[i] >= 30 && a[i] <= 37) || (a[i] >= 90 && a[i] <= 97)) fg = a[i]
       }
     }
-    BEGIN { bg = fg = "-"; esc = "\033" }
+    BEGIN { bg = fg = "-"; esc = "\033"; attrs = NONE = "000000000" }
     {
       text = ""; cells = 0; line = $0
       while (line != "") {
@@ -130,13 +149,25 @@ paint() { # <candidate text>
         if (match(line, "^" esc "[()].") || match(line, "^[\016\017]")) {
           line = substr(line, RLENGTH + 1); continue
         }
-        text = text substr(line, 1, 1); cellbg[++cells] = bg; cellfg[cells] = fg
+        text = text substr(line, 1, 1); reversed = substr(attrs, 7, 1) == 1
+        cellbg[++cells] = reversed ? fg : bg; cellfg[cells] = reversed ? bg : fg
+        look[cells] = bg "/" fg "/" attrs
         line = substr(line, 2)
+      }
+      if (reading == "pointed") {
+        if (cells == 0 || cellbg[1] == "-") next
+        sub(/^[^ ]* */, "", text); sub(/ *$/, "", text)
+        print text; exit
       }
       at = index(text, want)
       if (!at) next
       rest = substr(text, at + length(want))
       if (rest !~ /^ *$/) next
+      if (reading == "marks") {
+        for (i = at; i < at + length(want); i++)
+          if (look[i] != look[at]) printf "%s", substr(text, i, 1)
+        exit
+      }
       verdict = cellbg[at] "/" cellfg[at]
       for (i = at; i < at + length(want); i++)
         if (cellbg[i] "/" cellfg[i] != verdict) verdict = "mixed"
@@ -146,7 +177,7 @@ paint() { # <candidate text>
       print (verdict == "-/-" ? "plain" : verdict)
       found = 1; exit
     }
-    END { if (!found) print "absent" }'
+    END { if (reading == "paint" && !found) print "absent" }'
 }
 # Dressed means BOTH halves were chosen: a background alone leaves the text to
 # whatever the theme uses, which is how white ends up on yellow.
@@ -157,6 +188,12 @@ is_plain() { # <test name> <candidate>
 is_like() { # <test name> <candidate> <a pair paint() gave>
   local got; got="$(paint "$2")"
   if dressed "$got" && [ "$got" = "$3" ]; then ok; else bad "$1" "'$2' is painted: $got, wanted: $3"; fi; }
+marked() { # <test name> <candidate> <the characters that were matched>
+  local got; got="$(marks "$2")"
+  if [ "$got" = "$3" ]; then ok; else bad "$1" "'$2' has [$got] standing out, wanted [$3]"; fi; }
+search() { # <query> <a session it leaves out>
+  T send-keys -t "$RUN" -l "$1"; until_ok 10 gone "$2"; }
+gone()   { [ "$(paint "[TMUX] $1")" = absent ]; }
 
 # `000-cursor` sorts first, so the cursor rests there: fzf paints the row it is on
 # with colours of its own, which would pass for a rule's on any line under test.
@@ -173,6 +210,27 @@ start_picker </dev/null
 if choose Acme-api-2 C-y && [ "$(cat "$WORK/clipboard")" = "$FIX/plain" ]; then ok
 else bad "ctrl-y copies a plain session's path" "clipboard: [$(cat "$WORK/clipboard" 2>/dev/null)]"; fi
 
+# And to the letter: what fzf is called with and what it is given to list, as both
+# were before there were rules. The real fzf still runs, behind one that notes them.
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/fzf-args"\ntee "%s/fzf-input" | "%s" "$@"\n' \
+  "$WORK" "$WORK" "$(command -v fzf)" > "$WORK/stubs/fzf"
+chmod +x "$WORK/stubs/fzf"
+printf '%s\n' --footer 'ctrl-y  yank path' --bind \
+  "ctrl-y:execute-silent($(printf %q "$SESSIONIZER") --yank {})+abort" > "$WORK/plain-args"
+printf '%s\n' '[TMUX] 000-cursor' '[TMUX] Acme' '[TMUX] Acme-api-2' '[TMUX] Acme-api-42-login' \
+  '[TMUX] MyAcme' '[TMUX] acme-old' "$FIX/study/dirs/Acme-folder" > "$WORK/plain-input"
+for conf in '' $'TS_COLOUR_RULES=()\nTS_COLOUR_RULES_COMMAND=""'; do
+  rm -f "$WORK/fzf-args" "$WORK/fzf-input"
+  start_picker <<<"$conf"
+  for what in args input; do
+    if cmp -s "$WORK/plain-$what" "$WORK/fzf-$what"; then ok
+    else bad "without rules fzf's $what are what they always were, given [$conf]" \
+             "$(diff "$WORK/plain-$what" "$WORK/fzf-$what" 2>&1 | cat -v)"; fi
+  done
+  quit
+done
+rm "$WORK/stubs/fzf"
+
 # --------------------------------------------------------------------------
 # Name rules: anchored at the start of the name, and case-sensitive.
 # --------------------------------------------------------------------------
@@ -186,6 +244,17 @@ is_like  "a name rule colours every such session" '[TMUX] Acme-api-2' "$blue"
 is_plain "a name rule is case-sensitive" '[TMUX] acme-old'
 is_plain "a name rule is anchored at the start" '[TMUX] MyAcme'
 is_plain "a directory is never coloured" "$FIX/study/dirs/Acme-folder"
+
+# A query has to leave the colours alone and still show what it matched.
+search Acme acme-old
+is_like  "a coloured line keeps its colours when searched" '[TMUX] Acme-api-2' "$blue"
+marked   "a match stands out on a coloured line" '[TMUX] Acme-api-2' Acme
+marked   "a match stands out on a plain line" '[TMUX] MyAcme' Acme
+marked   "a match stands out on a directory" "$FIX/study/dirs/Acme-folder" Acme
+T send-keys -t "$RUN" C-u
+T send-keys -t "$RUN" -l MyAcme
+if until_ok 10 pointing MyAcme; then ok; else bad "the cursor reaches a plain line" "it is on: [$(pointed)]"; fi
+marked   "a match stands out on a plain line under the cursor" '[TMUX] MyAcme' MyAcme
 quit
 
 # --------------------------------------------------------------------------
@@ -260,6 +329,28 @@ else bad "every colour in the palette is drawn, and no two alike" "pairs: [$(ech
 is_plain "an unknown colour leaves its line plain" '[TMUX] Initech'
 is_plain "a rule that cannot be read is skipped" '[TMUX] MyAcme'
 is_like  "a rule that cannot be read costs the others nothing" '[TMUX] atrium' "$orange"
+
+# All nine again with a query typed, the cursor resting on each of them in turn.
+search hue- atrium
+visited="" spoilt=""
+for step in $NAMES; do
+  here="$(pointed)"; visited="$visited$here"$'\n'
+  lines="$pairs"
+  for c in $NAMES; do
+    was="${lines%%$'\n'*}"; lines="${lines#*$'\n'}"
+    now="$(paint "[TMUX] hue-$c")" found="$(marks "[TMUX] hue-$c")"
+    [ "$now" = "$was" ] && [ "$found" = hue- ] && continue
+    [ "$here" = "[TMUX] hue-$c" ] && c="$c under the cursor"
+    spoilt="$spoilt $c: $now with [$found] standing out, was $was;"
+  done
+  T send-keys -t "$RUN" Up
+  moved() { [ "$(pointed)" != "$here" ]; }
+  until_ok 1 moved
+done
+if [ "$(printf '%s' "$visited" | grep 'hue-' | sort -u | wc -l)" -eq 9 ]; then ok
+else bad "the cursor rests on every colour in turn" "it was on: [$(echo $visited)]"; fi
+if [ -z "$spoilt" ]; then ok
+else bad "a match stands out on every colour, and costs it nothing" "$spoilt"; fi
 quit
 for c in $NAMES; do T kill-session -t "=hue-$c"; done
 
@@ -281,6 +372,13 @@ cat > "$WORK/stubs/stuck-colours" <<'STUB'
 #!/bin/sh
 echo "name:MyAcme:green"
 exec sleep 20
+STUB
+# Never silent for as long as a second, and never done: only a limit on the whole
+# of it ends this. It gives up by itself well after the wait for the list does.
+cat > "$WORK/stubs/chatty-colours" <<'STUB'
+#!/bin/sh
+i=0
+while [ $i -lt 60 ]; do echo "name:MyAcme:green"; sleep 0.5; i=$((i + 1)); done
 STUB
 chmod +x "$WORK/stubs"/*-colours
 
@@ -308,19 +406,40 @@ is_like "the rule command runs where the picker was opened" '[TMUX] MyAcme' "$gr
 is_like "a path rule that is not absolute is skipped" '[TMUX] atrium' "$orange"
 quit
 
-for broken in broken-colours no-such-colours 'acme-colours "MyAcme' stuck-colours; do
+# Quiet in the popup is not the same as without a trace: whoever turned the log on
+# is told there.
+LOG="$WORK/log"
+says_anything() { T capture-pane -p -t "$RUN" | grep -qi -e 'cannot reach' -e 'not found' -e unexpected -e "$1"; }
+for broken in broken-colours no-such-colours 'acme-colours "MyAcme' stuck-colours chatty-colours; do
   if start_picker <<RULES
 TS_COLOUR_RULES=("name:Acme:blue")
 TS_COLOUR_RULES_COMMAND='$broken'
+TS_LOG=file TS_LOG_FILE='$LOG'
 RULES
   then ok; else bad "the picker survives [$broken]" "it never listed anything"; fi
   is_like  "the static rules outlive [$broken]" '[TMUX] Acme-api-2' "$blue"
   is_plain "no rule is taken from [$broken]" '[TMUX] MyAcme'
-  if [ ! -s "$OUT" ] && ! T capture-pane -p -t "$RUN" | grep -qi 'cannot reach\|not found\|unexpected'; then ok
-  else bad "nothing is said about [$broken]" "stderr: [$(cat "$OUT")]"; fi
+  if [ ! -s "$OUT" ] && ! says_anything "$broken"; then ok
+  else bad "nothing is said about [$broken]" "stderr: [$(cat "$OUT")], pane: [$(T capture-pane -p -t "$RUN")]"; fi
+  if grep -qF "$broken" "$LOG"; then ok
+  else bad "the log names [$broken]" "log: [$(cat "$LOG" 2>/dev/null)]"; fi
   if choose Acme-api-2 Enter && until_ok 10 on Acme-api-2; then ok
   else bad "the picker still jumps after [$broken]" "client is on: [$(current)]"; fi
 done
+
+if grep -F broken-colours "$LOG" | grep -q 'exit 3'; then ok
+else bad "the log says how a command failed" "log: [$(cat "$LOG" 2>/dev/null)]"; fi
+if grep -F chatty-colours "$LOG" | grep -q 'two seconds'; then ok
+else bad "the log says that a command took too long" "log: [$(cat "$LOG" 2>/dev/null)]"; fi
+
+# The other kind of log goes to stdout, which at that point is the list itself.
+start_picker <<'RULES'
+TS_COLOUR_RULES_COMMAND='broken-colours'
+TS_LOG=echo
+RULES
+if listed && ! says_anything broken-colours; then ok
+else bad "a log kept on screen stays out of the list" "pane: [$(T capture-pane -p -t "$RUN")]"; fi
+quit
 
 # --------------------------------------------------------------------------
 # A coloured line is only dressed: what it hands back is the plain one.

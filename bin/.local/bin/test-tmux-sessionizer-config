@@ -77,23 +77,28 @@ screen()      { T capture-pane -p -t "$RUN" 2>/dev/null; }
 # that every line is in.
 listed()      { screen | grep -q "$HOME_DIR/work/bench"; }
 finished()    { [ -s "$RC" ]; }
-close_picker() { T send-keys -t "$RUN" Escape; until_ok 10 finished; }
+# EXIT STATUS IS ASSERTED: changing one's mind is not an error.
+close_picker() {
+  T send-keys -t "$RUN" Escape
+  if until_ok 10 finished && [ "$(cat "$RC")" = 0 ]; then ok
+  else bad "Escape leaves the picker cleanly" "exit status: [$(cat "$RC" 2>/dev/null || echo none)]"; fi
+}
 
 # What a session's line is dressed in: the escapes tmux would send to draw its
 # row up to the name. The row is captured on its own because tmux then starts
 # from the terminal's defaults, so equal dress is equal text here.
-paint() { # <session>
+dress() { # <session>
   local row
   row="$(screen | grep -nE "\[TMUX\] $1( |\$)" | head -1 | cut -d: -f1)"
   [ -n "$row" ] || { echo absent; return; }
   T capture-pane -e -p -t "$RUN" -S $((row - 1)) -E $((row - 1)) | sed "s/\[TMUX\] $1.*//" | cat -v
 }
-is_like() { # <test name> <session> <another session>
-  local got want; got="$(paint "$2")"; want="$(paint "$3")"
+same_dress() { # <test name> <session> <another session>
+  local got want; got="$(dress "$2")"; want="$(dress "$3")"
   if [ "$got" != absent ] && [ "$got" = "$want" ]; then ok
   else bad "$1" "'$2' is painted [$got], '$3' is painted [$want]"; fi; }
-is_unlike() { # <test name> <session> <another session>
-  local got other; got="$(paint "$2")"; other="$(paint "$3")"
+other_dress() { # <test name> <session> <another session>
+  local got other; got="$(dress "$2")"; other="$(dress "$3")"
   if [ "$got" != absent ] && [ "$other" != absent ] && [ "$got" != "$other" ]; then ok
   else bad "$1" "'$2' is painted [$got], '$3' is painted [$other]"; fi; }
 
@@ -133,14 +138,14 @@ printf 'name:%s\n' Acme:green Globex:white hue-orange:orange hue-green:green hue
 STUB
 chmod +x "$RULES_FILE"
 open_picker
-is_like   "a session under the study folder is orange" beaker hue-orange
-is_like   "the file's first rule is drawn" Acme hue-green
-is_like   "and on every session it speaks for" Acme-api-2 hue-green
-is_like   "the file's second rule is drawn" Globex hue-white
-is_unlike "orange is not green" hue-orange hue-green
-is_unlike "green is not white" hue-green hue-white
-is_unlike "white is not plain" hue-white bare
-is_like   "a session neither speaks for is plain" personal bare
+same_dress  "a session under the study folder is orange" beaker hue-orange
+same_dress  "the file's first rule is drawn" Acme hue-green
+same_dress  "and on every session it speaks for" Acme-api-2 hue-green
+same_dress  "the file's second rule is drawn" Globex hue-white
+other_dress "orange is not green" hue-orange hue-green
+other_dress "green is not white" hue-green hue-white
+other_dress "white is not plain" hue-white bare
+same_dress  "a session neither speaks for is plain" personal bare
 BEFORE="$(screen)"
 said_nothing "with a file that works"
 
@@ -168,10 +173,10 @@ for state in no_file failing_file file_that_may_not_run; do
   rm -f "$RULES_FILE"
   "$state"
   open_picker
-  is_unlike "a session in a study topic is coloured, $when" beaker bare
-  is_like   "so is one in the study folder itself, $when" bookshelf beaker
+  other_dress "a session in a study topic is coloured, $when" beaker bare
+  same_dress  "so is one in the study folder itself, $when" bookshelf beaker
   for s in annex personal Acme Acme-api-2 Globex; do
-    is_like "$s is plain, $when" "$s" bare
+    same_dress "$s is plain, $when" "$s" bare
   done
   if until_ok 5 same_screen; then ok
   else bad "the list reads the same, $when" "pane: [$(screen)]"; fi
