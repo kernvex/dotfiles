@@ -117,6 +117,11 @@ details, no decisions (those live in `docs/adr/`).
   directory is never coloured. The *static rules* are the ones written in the
   configuration; a command may supply more.
 
+- **Study folder** — the one directory that holds everything being studied, a folder
+  per topic: `~/Documents/Learning`. It is known by its location alone. That sets it
+  apart from a teaching workspace (below), which is made by its mission file: most of
+  those sit in the study folder, but a topic belongs there without being one.
+
 ## Conversation terms
 
 - **Conversation** — one Claude Code session: the transcript a pane is attached
