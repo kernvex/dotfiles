@@ -15,6 +15,10 @@ fish/.config/fish/functions/
 # into the package directory cannot be committed by accident. The tracked
 # documentation of the format is slot-table.example.lua, which uses invented names.
 hammerspoon/.hammerspoon/slot-table.lua
+# A machine's own colour rules for the sessionizer live at
+# ~/.config/tmux-sessionizer/colour-rules, beside the linked config and never here.
+# Listed for the same reason: a folded stow would put the file in this directory.
+tmux-sessionizer-config/.config/tmux-sessionizer/colour-rules
 
 # issues, wayfinder maps and working notes (see docs/agents/issue-tracker.md).
 # Specs are NOT here — they live committed in docs/superpowers/specs/, because
