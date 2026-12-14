@@ -11,18 +11,32 @@
 #   2. INNER attached from a pane of OUTER, which is the only way to get a real
 #      client onto it. A command-prompt needs one — `send-keys` to a pane while
 #      the prompt is open blocks tmux's command queue instead of typing into it —
-#      so the actual `:42<CR>` round trip, and the RENDERED gutter, are asserted
-#      through the outer pane's capture. The gutter is drawn over the mode's
-#      screen and never reaches the inner pane's grid, so outer capture is the
-#      only place it is visible at all.
+#      so the actual `:42<CR>` round trip is asserted through the outer pane's
+#      capture. The outer capture is also the only place a gutter would be
+#      visible: it is drawn over the mode's screen and never reaches the inner
+#      pane's grid, which is why the regression test at the bottom of this file
+#      has to go through two servers to see anything at all.
+#
+# THE POINT OF THE LAST TWO SECTIONS. The gutter was on until a screenshot
+# showed characters missing from a transcript. tmux writes the numbers into the
+# pane's existing width and clips the right edge rather than rewrapping, so a
+# line as wide as the pane loses its last `width` characters while copy mode
+# renders. It is off now, and `C-n` raises it for one reading at a time.
+#
+# So the bottom of this file asserts two opposite things, and both matter: that
+# the default path loses NOTHING, and that C-n's path loses exactly what it is
+# supposed to and puts it back. Neither can be checked against the fixture up
+# here, which is short and indented — content a four-column gutter displaces
+# without cutting. That is precisely how the old gutter assertions passed for
+# weeks while the feature ate text.
 #
 # EXIT STATUS IS ASSERTED, not just output — same lesson test-tmux-open-url and
 # test-claude-tmux record in their headers.
 #
 # On restating config: the theme colours and the `:` binding are read back out
 # of the running server rather than copied here. The option VALUES this file
-# does name (`absolute`, `bold`) are the assertion itself and cannot be read
-# from anywhere without asserting nothing.
+# does name (`off`, `relative`, `bold`) are the assertion itself and cannot be
+# read from anywhere without asserting nothing.
 set -uo pipefail
 
 HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,14 +50,23 @@ TO() { tmux -L "$OUT" "$@"; }
 trap 'T kill-server 2>/dev/null; TO kill-server 2>/dev/null' EXIT
 
 LINES=200
+# INDENTED BY TWO, deliberately. `:` ends on back-to-indentation, and against
+# flush-left content that command is indistinguishable from doing nothing —
+# every assertion about it would pass on a binding that omitted it entirely.
+# The indent is what makes column 2 a claim. Everything that reads this text
+# tolerates the leading blank. Note this fixture is NOT the one the gutter cases
+# use — they build their own, one pane wide, for the reason given down there.
+INDENT="  "
 T -f "$CONF" new-session -d -s in -x 80 -y 24 \
-  "for i in \$(seq 1 $LINES); do echo \"content-line-\$i\"; done; exec sleep 600" \
+  "for i in \$(seq 1 $LINES); do echo \"$INDENT""content-line-\$i\"; done; exec sleep 600" \
   || { echo "could not start scratch server"; exit 1; }
 
 PANE="in:1.0"   # base-index 1
 
 # The theme lands via TPM's run-shell, which can finish after new-session
-# returns; the colour assertions below need @thm_* populated.
+# returns. Both the gutter colour assertions and the COPY/LINE pills are built
+# out of @thm_*, so a capture taken before TPM finishes would come back unstyled
+# and fail for the wrong reason.
 for _ in $(seq 50); do
   [ -n "$(T show -gv @thm_rosewater 2>/dev/null)" ] && break
   sleep 0.2
@@ -66,12 +89,13 @@ HSIZE="$(T display -p -t "$PANE" '#{history_size}')"
 [ "$HSIZE" -gt 0 ] || { echo "history never filled"; exit 1; }
 # From here HSIZE is only evidence the fill finished; line_text re-reads it.
 
-# Wired at all? Without this a tmux predating the feature reports a wall of
-# opaque failures instead of the one fact that explains them.
+# Wired at all? `off` is what this config sets; EMPTY is a tmux predating the
+# option, where the guard in the conf skips the block and the gutter cannot
+# exist either. Both are fine. Anything else is a gutter, and a gutter clips.
 case "$(T show -gwv copy-mode-line-numbers 2>/dev/null)" in
-  relative) ;;
-  *) echo "copy-mode-line-numbers is not relative — is the conf edit in place,"
-     echo "and does this tmux ($(T display -p '#{version}')) have the option?"
+  off|"") ;;
+  *) echo "copy-mode-line-numbers is '$(T show -gwv copy-mode-line-numbers)', not off."
+     echo "Any mode but off clips full-width lines — see the last case in this file."
      exit 1 ;;
 esac
 
@@ -119,8 +143,13 @@ TARGET=30
 
 # --- static: options and binding, read back off the running server ----------
 
-assert_eq "numbering is relative, so 0 is the cursor and history counts upward" \
-  "relative" "$(T show -gwv copy-mode-line-numbers)"
+assert_eq "the gutter is off, because every other setting clips the pane" \
+  "off" "$(T show -gwv copy-mode-line-numbers)"
+
+# Set even though the gutter starts off: C-n can raise it, and tmux's own
+# defaults are yellow and dim white rather than this theme's. Read back through
+# #{T:...} so that what is asserted is what a DRAW would resolve, not the
+# unexpanded format string sitting in the option.
 assert_eq "gutter style resolves to the theme's recessive overlay" \
   "fg=$OVERLAY" "$(fmt '#{T:copy-mode-line-number-style}')"
 assert_eq "current-line style resolves to the theme's unspent rosewater" \
@@ -134,13 +163,20 @@ case "$COLON" in *goto-line*)
   *) ok ;;
 esac
 
+# Landing on the text rather than in the middle of it. `back-to-indentation`
+# is vim's `^`, which is what "the first character" means — NOT `0` then `w`:
+# on a line whose text starts at column 0 that pair lands on the second word.
+assert_contains "\`:\` finishes on the line's first character" \
+  "back-to-indentation" "$COLON"
+
+
 # --- behavioural: the motion the binding issues -----------------------------
 # The fixture prints content-line-1..200, so the line the cursor sits on names
 # its own position and "N lines back" can be checked by arithmetic on the text
 # rather than by translating screen coordinates.
 
 cursor_num() { # the K in content-line-K under the cursor
-  fmt '#{copy_cursor_line}' | sed -n 's/^content-line-\([0-9]*\).*/\1/p'
+  fmt '#{copy_cursor_line}' | sed -n 's/^ *content-line-\([0-9]*\).*/\1/p'
 }
 
 recopy
@@ -175,10 +211,11 @@ assert_exit "an over-long count does not error" 0 "$code"
 assert_eq "an over-long count clamps at the oldest line held" "1" "$(cursor_num)"
 x cancel
 
-# --- the real keystroke, and the rendered gutter ----------------------------
+# --- the real keystroke -----------------------------------------------------
 # Everything above drives the commands directly. This drives the KEY, through a
 # client that genuinely exists, which is the only way the command-prompt half of
-# the binding is exercised at all.
+# the binding is exercised at all. The gutter itself is rendered and read two
+# sections down, where there is content wide enough for it to damage.
 
 TO new-session -d -s out -x 100 -y 30 "tmux -L $IN attach -t in" \
   || { echo "could not start the outer server"; exit 1; }
@@ -194,12 +231,43 @@ T copy-mode -t "$PANE"; sleep 0.4
 x history-bottom
 x cursor-up
 key_start="$(cursor_num)"
-TO send-keys -t out ':'; sleep 0.5
+
+# Off the first character first, so the landing column below is a claim about
+# back-to-indentation rather than about where the cursor happened to sit.
+#
+# `end-of-line` and NOT a counted `cursor-right`: at the last column
+# cursor-right WRAPS onto the following line, which moved the cursor a line
+# down as well as leaving the column at 0 — it broke the line arithmetic below
+# and the precondition it was meant to establish, in one go. Measured.
+x end-of-line
+assert_ne "precondition: the cursor is away from the text's first character" \
+  "${#INDENT}" "$(fmt '#{copy_cursor_x}')"
+
+# THE PILL, while the prompt is open and before anything is typed. This is the
+# whole of option A: the prompt draws on the pill ROW, so the indicator has to
+# sit beside COPY rather than replace it — and the capture proves both are up
+# at once. Only the outer client can be in this state at all.
+TO send-keys -t out ':'; sleep 0.6
+PROMPT_RENDER="$(TO capture-pane -p -t out)"
+assert_contains "the LINE pill shows while the count is being typed" \
+  "LINE" "$PROMPT_RENDER"
+assert_contains "and COPY is still beside it, not covered by the prompt" \
+  "COPY" "$PROMPT_RENDER"
+
 TO send-keys -t out "$JUMP"; sleep 0.3
 TO send-keys -t out Enter; sleep 0.7
 
 assert_eq "typing \`:$JUMP\` for real goes $JUMP lines back" \
   "$((key_start - JUMP))" "$(cursor_num)"
+assert_eq "and lands on the line's first character, not the old column" \
+  "${#INDENT}" "$(fmt '#{copy_cursor_x}')"
+
+# Gone again once the prompt closes: the pill tracks the prompt, not the mode.
+assert_contains "COPY survives the prompt closing" "COPY" "$(TO capture-pane -p -t out)"
+case "$(TO capture-pane -p -t out)" in
+  *LINE*) fail "the LINE pill is still up after the prompt closed" ;;
+  *) ok ;;
+esac
 
 # Typos must not throw you out of copy mode or move you.
 here="$(cursor_num)"
@@ -210,22 +278,160 @@ TO send-keys -t out ':'; sleep 0.4; TO send-keys -t out 'abc'; sleep 0.3
 TO send-keys -t out Enter; sleep 0.6
 assert_eq "a non-numeric count moves nothing" "$here" "$(cursor_num)"
 assert_eq "and also leaves you in copy mode" "1" "$(fmt '#{pane_in_mode}')"
+
 # Not silent, unlike the bare Enter above: tmux complains on the status line.
 # Asserted so the config comment beside the binding cannot drift from it.
+#
+# `command-prompt -N` would make this unreachable by refusing letters at the
+# prompt, and was tried for exactly that. It also makes Enter leave copy mode —
+# measured, with the template still receiving the number — so the error stays
+# and -N does not. This case is what would fail if anyone adds it back.
 assert_contains "a non-numeric count says so rather than failing quietly" \
   "Repeat count invalid" "$(TO capture-pane -p -t out)"
 
-# The gutter is painted over the mode's screen and never lands in the inner
-# pane's grid, so the outer capture is the only place it can be seen. Step the
-# cursor down first: a counted motion leaves it on the TOP row, where there is
-# nothing above it to number, and the whole point is the numbers going back.
-x -N 3 cursor-down; sleep 0.4
-mid="$(cursor_num)"
-RENDER="$(TO capture-pane -p -t out)"
-assert_contains "the cursor's own line is 0" "  0 content-line-$mid" "$RENDER"
-assert_contains "one line back is 1" "  1 content-line-$((mid - 1))" "$RENDER"
-assert_contains "two lines back is 2" "  2 content-line-$((mid - 2))" "$RENDER"
-assert_contains "three lines back is 3" "  3 content-line-$((mid - 3))" "$RENDER"
+# --- COPY MODE MUST NOT LOSE A SINGLE COLUMN --------------------------------
+# The regression this file exists for. A gutter is painted over the mode's own
+# screen and never lands in the inner pane's grid, so `T capture-pane` cannot
+# see the damage — it reports the untouched backing grid and passes either way.
+# Only the OUTER capture shows what a human would be looking at.
+#
+# The fixture at the top of this file cannot carry this case: it is indented and
+# short, so a four-column gutter would displace it without cutting anything off.
+# This needs a line exactly as wide as the pane, which means asking the pane how
+# wide it is AFTER the outer client attached and resized it.
+x cancel
+WIDTH="$(fmt '#{pane_width}')"
+[ "${WIDTH:-0}" -gt 20 ] || { echo "pane width came back as '$WIDTH'"; exit 1; }
+
+# A ruler line is exactly one pane wide, printable end to end, and carries its
+# own index. Each property is load-bearing:
+#
+#   - EXACTLY the pane width, or a gutter has room to displace it without
+#     cutting, which is how the fixture at the top of this file passed for weeks
+#     while the feature ate text.
+#   - Printable throughout, because capture-pane trims trailing whitespace: a
+#     ruler padded with spaces would be trimmed back and "pass".
+#   - HEAD/TAIL sentinels rather than a bare repeating pattern. Against
+#     `0123456789` repeated, any twelve-character tail also occurs a dozen times
+#     mid-line, so an edge assertion matches the surviving middle and reports
+#     success on a line that has just been cut.
+#   - A four-digit index, so one ruler line is distinguishable from the next.
+#     The toggle cases below have to say WHICH line the cursor came back to, and
+#     forty identical lines cannot answer that.
+RULERS=40
+ruler() { # <index> -> the full-width line that index prints
+  python3 -c "print('HEAD%04d' % int('$1') + ''.join(str(i % 10) for i in range($WIDTH - 12)) + 'TAIL')"
+}
+RULER="$(ruler 20)"
+assert_eq "the ruler is exactly one pane wide" "$WIDTH" "${#RULER}"
+
+T new-window -t in: "python3 -c \"
+w = $WIDTH
+for i in range(1, $RULERS + 1):
+    print('HEAD%04d' % i + ''.join(str(j % 10) for j in range(w - 12)) + 'TAIL')
+\"; exec sleep 600"
+RPANE="$(T display -p '#{pane_id}')"
+for _ in $(seq 50); do
+  case "$(TO capture-pane -p -t out)" in *"$RULER"*) break ;; esac
+  sleep 0.2
+done
+
+# The index of the ruler line under the cursor, so a rebuild of the mode can be
+# checked against where it started.
+ruler_num() { T display -p -t "$RPANE" '#{copy_cursor_line}' | sed -n 's/^HEAD\([0-9]\{4\}\).*/\1/p'; }
+
+# The EFFECTIVE option, resolved the way tmux resolves it. `show -wv` reports
+# only the window-local value and comes back EMPTY while none is set, so reading
+# it alone would call an untouched window "not off" and fail for no reason.
+gutter() {
+  v="$(T show -wv -t "$RPANE" copy-mode-line-numbers 2>/dev/null)"
+  [ -n "$v" ] || v="$(T show -gwv copy-mode-line-numbers)"
+  printf '%s' "$v"
+}
+
+# Precondition, and the control for the case below: outside copy mode the full
+# width renders. If this fails the ruler or the sizing is wrong, not the config.
+assert_contains "precondition: a full-width line renders whole outside copy mode" \
+  "$RULER" "$(TO capture-pane -p -t out)"
+
+T copy-mode -t "$RPANE"
+x_r() { T send-keys -t "$RPANE" -X "$@"; }
+x_r -N 3 cursor-up          # off the bottom edge, into the body of the ruler block
+sleep 0.6
+MODE_RENDER="$(TO capture-pane -p -t out)"
+
+# THE assertion. With copy-mode-line-numbers at anything but off this fails,
+# and it fails by exactly the gutter's width — measured at 4 columns against a
+# short scratch history, 7 against the 200k history-limit the live config sets,
+# because tmux sizes the gutter off history_size rather than off the numbers it
+# actually shows.
+assert_contains "copy mode renders a full-width line without losing a column" \
+  "$RULER" "$MODE_RENDER"
+
+# Named separately so a failure says WHICH end went missing. tmux 3.7 clips the
+# right, so TAIL is the one that actually goes; HEAD is here because a future
+# tmux that overwrote the left instead would otherwise slip past unnoticed.
+assert_contains "and the head of the line survives" "HEAD" "$MODE_RENDER"
+assert_contains "and the tail of the line survives" "TAIL" "$MODE_RENDER"
+
+# --- C-n: the gutter on request, and only on request -------------------------
+# The gutter can only be raised at ENTRY — setting the option mid-mode does not
+# redraw, and neither does a following motion; the stale gutter stays painted.
+# Measured. So C-n cannot be a toggle in the ordinary sense: it saves the
+# position, cancels, flips the option, re-enters and puts the cursor back. That
+# is the `q` binding's save and the `'` binding's restore with a setw between
+# them, which is why the position arithmetic is not reinvented here.
+#
+# Driven through the OUTER client as a real keypress. The commands could be
+# issued directly, but then the binding itself — the part that can be wrong —
+# would never run.
+before_num="$(ruler_num)"
+assert_ne "precondition: the cursor is on an identifiable ruler line" "" "$before_num"
+
+TO send-keys -t out C-n; sleep 1.0
+GUTTER_RENDER="$(TO capture-pane -p -t out)"
+
+assert_eq "C-n raises the gutter" "relative" \
+  "$(gutter)"
+assert_eq "and leaves you in copy mode" "1" "$(T display -p -t "$RPANE" '#{pane_in_mode}')"
+assert_eq "and on the line you were reading" "$before_num" "$(ruler_num)"
+
+# The loss is now the POINT: you asked for it. Asserted rather than tolerated,
+# so that a tmux which stopped clipping would tell us the whole feature can come
+# back rather than passing quietly.
+assert_contains "the gutter is really drawn — 0 at the cursor" "  0 HEAD" "$GUTTER_RENDER"
+case "$GUTTER_RENDER" in
+  *TAIL*) fail "the gutter is up but nothing was clipped — has tmux changed?" ;;
+  *) ok ;;
+esac
+
+# The race this design has to win. C-n's own `cancel` fires pane-mode-changed,
+# whose hook sets the option back to off; the binding's write must land after
+# the hook's, every time. The two assertions above are what fails if it does
+# not, so this one exists to name the cause when they do.
+assert_eq "the exit hook did not clobber C-n's own write" "relative" \
+  "$(gutter)"
+
+TO send-keys -t out C-n; sleep 1.0
+BACK_RENDER="$(TO capture-pane -p -t out)"
+assert_eq "a second C-n puts it away" "off" \
+  "$(gutter)"
+assert_contains "and the full width comes back" "$(ruler "$before_num")" "$BACK_RENDER"
+assert_eq "and you are still on the same line" "$before_num" "$(ruler_num)"
+
+# The opt-in half. Leaving copy mode must reset, or the next plain `prefix [`
+# inherits a gutter nobody asked for — which is the whole failure this feature
+# was built to avoid reintroducing.
+TO send-keys -t out C-n; sleep 1.0
+assert_eq "precondition: the gutter is up again" "relative" \
+  "$(gutter)"
+T send-keys -t "$RPANE" -X cancel; sleep 0.8
+assert_eq "leaving copy mode puts the gutter away" "off" \
+  "$(gutter)"
+
+T copy-mode -t "$RPANE"; T send-keys -t "$RPANE" -X -N 3 cursor-up; sleep 0.8
+assert_contains "so the next plain entry has no gutter" \
+  "$(ruler "$(ruler_num)")" "$(TO capture-pane -p -t out)"
 
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

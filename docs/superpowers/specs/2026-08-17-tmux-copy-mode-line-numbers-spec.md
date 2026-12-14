@@ -319,3 +319,135 @@ being chosen, and twice the measurement was of the wrong situation — a scrolle
 common case is an unscrolled one. Rendering the thing and looking at it caught in one screenshot
 what three rounds of format probes had not.
 
+
+## Amendment, 2026-08-19 — an indicator for the prompt, and landing on the text
+
+Two additions after living with the feature. Both are small; one of them cost a recommendation.
+
+**A LINE pill, beside COPY.** There is no format meaning "a prompt is open" — `#{message}`
+exists only inside `message-format` and is empty everywhere else — so `status-left` cannot grow
+this pill on its own. The prompt is the only thing that knows it is open, so the indicator is
+built out of the prompt rather than beside it: `message-line 1` moves the prompt from the blank
+breathing row onto the pill row, a `width=` on `message-style` keeps the rest of the bar visible
+around it, and `message-format` repaints the pills, adds LINE, then draws `#{message}`.
+
+That forced a small refactor: the pill conditionals moved from `status-left` into a `@pills`
+user option read by both, because the prompt repaints that row and pills defined in only one
+place would blank while you typed.
+
+`message-format` is **global** — it draws `/`, `?`, `prefix+,`, `prefix+:` and every error
+message too — so the pill is gated on the prompt's own text (`#{m:*back N lines*,#{message}}`).
+There is no prompt-type format to ask instead.
+
+Colour is maroon, the last accent nothing else here spends. Every other candidate can be lit at
+the same moment: sky is COPY (always, in this state), mauve is VISUAL, green is SEARCH,
+rosewater is the gutter's current line, peach and yellow are the Claude window pills.
+
+Two measurements worth keeping. The prompt defaults to status line **0**, which under `status 2`
+is the blank spacer row — so it never covered the pills to begin with; moving it to line 1 is
+what puts the indicator beside them, and the cost is that the first window pill or two is hidden
+for as long as you are typing. And `message-style` **must be set after TPM**: catppuccin sets it
+itself, so the block placed with the pills was silently overwritten and the prompt kept the
+theme's centred teal. The test caught it because it reads the option back off a running server
+rather than trusting the file.
+
+**`:` now ends on `back-to-indentation`,** so the count leaves you on the line's first character
+instead of whatever column you were in. That is vim's `^` — and deliberately not `0` then `w`,
+which on a line whose text starts at column 0 lands on the *second* word. The test fixture had
+to be indented for this to be testable at all: against flush-left content the command is
+indistinguishable from doing nothing, and every assertion about it would pass on a binding that
+omitted it.
+
+**`command-prompt -N` was recommended and is rejected, on measurement.** It accepts only numeric
+key presses, which would make a typo unenterable and delete the "Repeat count invalid" path
+entirely — strictly better, on paper. Measured: **with `-N`, pressing Enter leaves copy mode.**
+The template still receives the number correctly and the mode survives the typing; it is the
+accept itself that cancels. Staying in copy mode is the whole point of using a motion here, so
+the error message stays and `-N` does not. The case asserting that message is now the thing that
+would fail if anyone adds `-N` back.
+
+One incidental finding, from a test that failed for the wrong reason: at the last column,
+`cursor-right` **wraps onto the following line**. It was being used to move the cursor off the
+first character to set up the `^` assertion, and it moved the cursor a line down as well —
+breaking the line arithmetic and the precondition together. `end-of-line` is the non-wrapping
+way to say that.
+
+## Amendment, 2026-08-23 — the gutter is off, and this is what it cost
+
+A screenshot of a Claude transcript in copy mode, with characters missing from the text. ADR
+0013 is the decision; this records what it does to the spec above.
+
+**Everything about the gutter is reversed.** User stories 1, 2, 12, 16, 17 and 18 are withdrawn —
+there is no gutter, so there is no numbering to anchor, no colour to theme, and no current line
+to highlight. Stories 3 through 11 are *degraded, not withdrawn*: `:` still moves back N lines,
+still lands on the first character, still composes with `v`, still clamps; you no longer have a
+number to read, so N is estimated rather than seen. Stories 14 and 15 are now trivially true and
+for the first time actually true — the pane is never narrowed, including inside copy mode, which
+is what the previous four amendments each believed they were preserving.
+
+**The accepted cost was accepted in the wrong units.** Implementation Decisions above says the
+gutter "clips the right edge of full-width lines, which is the accepted price", and the Amendment
+of 2026-08-18 (second pass) drew exactly the right lesson from a screenshot — "rendering the
+thing and looking at it caught in one screenshot what three rounds of format probes had not" —
+and then applied it only to the numbering, not to the clipping sitting in the same paragraph. The
+clip was measured correctly every time and never once described as missing text.
+
+Two things were not known when the price was agreed. The gutter width comes from
+`screen_hsize(backing)`, so `relative` numbering pays for the *history depth*, not for the one or
+two digits it draws: seven columns against the 200k `history-limit` set a few lines away in the
+same config. And soft-wrapped prose makes a right-edge clip a per-wrap-point loss rather than a
+per-paragraph one, which is the entire content of the panes this was built for.
+
+**No setting fixes it.** Three options exist, the width formula is mode-independent and floors at
+four columns, and toggling mid-mode does not redraw — measured, including the following motion
+that also fails to force it. Setting the option before *entering* copy mode does work, which is
+the shape any on-demand gutter would have to take; it is out of scope here and named in ADR 0013.
+
+**The Testing Decisions section was answered on its own terms and still missed this.** It asks
+for observable behaviour, the shipped string rather than a duplicate, and a real client for the
+rendered gutter — all of which the test file did. The fixture was `  content-line-N`: indented by
+two and about eighteen characters wide, in an eighty-column pane. A four-column gutter displaces
+that without cutting anything off, so every gutter assertion passed while the feature was eating
+text. The gap was not rigour, it was the fixture: nothing in the file was ever as wide as the
+pane. The new case builds a ruler exactly `#{pane_width}` wide with `HEAD` and `TAIL` sentinels
+at its ends, and asserts through the outer client that both survive copy mode. A plain repeating
+pattern was tried first and rejected on the same grounds as the old fixture — any twelve-character
+tail of `0123456789…` also occurs mid-line, so the assertion matched the surviving middle and
+reported success on a line that had just been cut.
+
+## Amendment, 2026-08-23 (second pass) — `C-n`, and the gutter as something you ask for
+
+The amendment above turned the gutter off and said an on-demand one was buildable but not built.
+It is built now. ADR 0013 carries the decision; three things belong here.
+
+**It is a key pressed DURING copy mode, not a second way to enter it.** The alternative — an
+entry key, chosen before you start reading — was rejected on the flow rather than the mechanism:
+you do not know you want a count until you are already reading back and the thing you want is off
+screen. `C-n` therefore rebuilds the mode in place, which is the `q` binding's save and the `'`
+binding's restore with one `setw` between them. Stories 3 through 11 come back off degraded, and
+1, 2, 12, 16, 17 and 18 come back outright, now conditional on having asked.
+
+**The glossary entry this spec declined is now written.** Further Notes above lists *the gutter*
+as a deliberate non-candidate, on the grounds that the glossary is for terms this repo coins and
+that one is tmux's. That reasoning has expired: the word now carries a meaning specific to this
+config — off by default, raised for one reading, never inherited by the next — which is exactly
+what a glossary entry is for. *Absolute line* and *position indicator* stay out on the original
+grounds.
+
+**Two costs were measured and accepted rather than designed around.** The option's scope is the
+window, so a sibling pane also in copy mode gets the gutter too; `set -p` is accepted silently and
+lands at window scope regardless. And the rebuild discards an active selection. Reading is what
+the key is for.
+
+**Testing.** The bottom of the test file now asserts two opposite things on purpose: that the
+default path loses nothing, and that `C-n`'s path loses exactly what it should and gives it back.
+The clipping under `C-n` is asserted rather than tolerated, so that a future tmux which stopped
+clipping would announce that the whole feature can return instead of passing quietly. The ruler
+fixture gained a four-digit index per line, because "the cursor came back to the line it left"
+cannot be checked against forty identical lines.
+
+One finding worth keeping, from a bug that survived a review of the binding by eye. The scroll
+restore is guarded on `n > 0` and the cursor-row restore was inside that same guard. Parked at
+the end of the buffer — where copy mode starts, so the common case rather than an edge —
+`scroll_position` is 0, so `n` is 0, and the row restore was skipped along with the scroll. The
+guard was sized for one of the two restores it was wrapping.

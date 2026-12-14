@@ -44,8 +44,11 @@ anyway, because the measured cost of keeping it is small.
 That cost, accepted knowingly: Claude Code nags that the wheel does nothing, scrollback is
 keyboard-only through prefix `[`, and text selection is WezTerm-native again instead of
 landing in a tmux buffer. If the mouse is ever restored, the `MouseDragEnd1Pane` binding must
-come back with it — it is in the config's git history — and the line-number gutter of ADR 0011
-will not appear in copy mode entered by wheel.
+come back with it — it is in the config's git history. The carve-out that used to matter here is
+now nearly moot: tmux suppresses the line-number gutter in copy mode entered by wheel, and ADR
+0013 made the gutter off by default anyway. It would still be reachable in such a pane, because
+`C-n` cancels and re-enters through the `copy-mode` command rather than through the mouse, and it
+is the entry route that sets the per-mode flag tmux clears for a wheel.
 
 **Ctrl-f.** The sessionizer was bound in two places, and both had a hole. The fish
 binding only fires at a fish prompt, so inside any full-screen TUI the keystroke goes to

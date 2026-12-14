@@ -194,6 +194,24 @@ details, no decisions (those live in `docs/adr/`).
   window's signature. What keeps a slot honest when you open a window from Chrome's own
   profile menu rather than by pressing the key.
 
+## Copy mode terms
+
+- **Gutter** — the column of line numbers tmux can draw down the left of a pane while
+  copy mode renders. tmux's word rather than one this repo coins, and here because the
+  thing needs a name to say what it costs: tmux writes the gutter *into* the pane's
+  existing width instead of widening the pane, so a line as wide as the pane loses its
+  last four to seven characters for as long as the gutter is up. Against the soft-wrapped
+  prose of a conversation that is characters missing at every wrap point, not at the end
+  of a paragraph, which is why it is off unless asked for. Raised for the one reading that
+  asks for it and never inherited by the next: it goes away when you leave copy mode,
+  whichever key you leave by.
+
+## Status bar terms
+
+- **Pill** — one labelled, coloured capsule in the status bar naming a state that is true
+  right now: PREFIX, COPY, VISUAL, SEARCH, LINE. Each owns a colour nothing else can be
+  wearing at the same moment, so two lit pills are never ambiguous.
+
 ## Teaching terms
 
 - **Teaching workspace** — a directory that *is* a course: a `MISSION.md` saying why

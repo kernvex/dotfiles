@@ -1,5 +1,13 @@
 # Copy mode numbers relative to the cursor, and `:` is a motion rather than a jump
 
+> **Superseded in part by ADR 0013.** The gutter is off by default: it clips the last four to
+> seven characters off every full-width line while copy mode renders, which against soft-wrapped
+> prose means characters missing at every wrap point. `C-n` raises it for one reading at a time,
+> so the numbering argument below still describes what you get when you ask — `relative` remains
+> the right mode, and `absolute` and `default` remain rejected. The `:` binding is unchanged and
+> still shipped. Read the Consequences section below alongside ADR 0013: it names the clipping
+> correctly and weighs it wrongly.
+
 tmux 3.7 can draw a line-number gutter in copy mode, and `:` has always been bound to
 `goto-line`, so "read a number and jump to it" looks like it needs no decision at all. It took
 three attempts, because tmux's three numbering modes answer three different questions and only
