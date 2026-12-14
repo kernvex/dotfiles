@@ -4,8 +4,9 @@
 #   browse-here <url|path>...
 #
 # $BROWSER names this, so it is what gh, Python's webbrowser (gcloud, az, aws),
-# Claude Code and wizards run when they open a link, a login page above all. They
-# start it in their own folder, and that folder picks the browser. One executable
+# Claude Code and wizards run when they open a link, a login page above all. The
+# folder they run in picks the browser. Most start this in that folder; Claude Code
+# starts it in /, so there the calling program's own folder is read. One executable
 # with no arguments of its own, because Python skips a $BROWSER holding a command
 # line and opens the default browser instead.
 #
@@ -28,12 +29,20 @@ to_url() {
   printf 'file://%s' "$p"
 }
 
+# Only the direct parent is asked. Further up sits the tmux server, whose folder is
+# wherever it was first started, which may be another job's.
+from=()
+if [ "$(pwd -P)" = / ]; then
+  caller="$(/usr/sbin/lsof -a -p "$PPID" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"
+  if [ -n "$caller" ] && [ "$caller" != / ] && [ -d "$caller" ]; then from=(--from "$caller"); fi
+fi
+
 status=0
 for arg in "$@"; do
   url="$(to_url "$arg")"
   if ! command -v identity >/dev/null 2>&1; then
     open "$url" || status=1
-  elif ! identity browser open -- "$url"; then
+  elif ! identity browser open ${from[@]+"${from[@]}"} -- "$url"; then
     echo "not opened; open it in the right browser by hand: $url" >&2
     # A captured stderr means the caller reports the failure itself. In a terminal
     # the reason is already on screen, and failing would make Python's webbrowser
