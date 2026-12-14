@@ -41,3 +41,11 @@ messages, and no rebase was realistically going to happen.
 this way needs a tell that survives into the UI. The yank's footer row in the
 picker is one: if it stops being drawn, the feature left with it, and that is
 visible before a keypress finds out the hard way.
+
+## Addendum, 2026-12-14: the tell for colour rules
+
+Colour rules shipped this way too, and their tell is the colour itself: if the sessions a
+rule speaks for are drawn plain, either the feature left with a bump or the rule gave
+nothing. A rule command that fails says nothing in the picker, and with `TS_LOG=file` the
+log file records which command it was and what went wrong. Nothing more is added to the
+picker, neither a footer row nor a message.
