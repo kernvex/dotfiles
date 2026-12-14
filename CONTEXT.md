@@ -112,10 +112,10 @@ details, no decisions (those live in `docs/adr/`).
 
 - **Colour rule** — a statement that live sessions of one kind are drawn on one colour
   in the picker: a *name rule* speaks for sessions by how their name starts, a *path
-  rule* by the directory they work in. The *static rules* are the ones written in the
-  configuration; a command may supply more. It dresses the line and changes nothing else:
+  rule* by the directory they work in. It dresses the line and changes nothing else:
   a coloured session candidate is chosen and copied exactly as a plain one. A walked
-  directory is never coloured.
+  directory is never coloured. The *static rules* are the ones written in the
+  configuration; a command may supply more.
 
 ## Conversation terms
 
