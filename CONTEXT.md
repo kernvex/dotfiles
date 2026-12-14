@@ -110,6 +110,12 @@ details, no decisions (those live in `docs/adr/`).
   in. What the picker means by a candidate regardless of how the line reads, so that
   jumping to one and copying one are the same question answered twice.
 
+- **Colour rule** — a statement that live sessions of one kind are drawn on one colour
+  in the picker: a *name rule* speaks for sessions by how their name starts, a *path
+  rule* by the directory they work in. It dresses the line and changes nothing else:
+  a coloured session candidate is chosen and copied exactly as a plain one. A walked
+  directory is never coloured.
+
 ## Conversation terms
 
 - **Conversation** — one Claude Code session: the transcript a pane is attached

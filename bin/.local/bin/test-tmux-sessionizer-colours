@@ -1,0 +1,339 @@
+#!/usr/bin/env bash
+# End-to-end tests for the sessionizer's colour rules, with the REAL fzf.
+#
+#   ./test-tmux-sessionizer-colours                       the sessionizer beside this file
+#   TMUX_SESSIONIZER=<path> ./test-tmux-sessionizer-colours    any other copy
+#
+# exit 0 = pass
+#
+# TOLD WHERE THE SCRIPT LIVES because the sessionizer is a submodule: in a fresh
+# worktree its directory is empty, and the commit under test may exist only in a
+# checkout somewhere else. A path that leads nowhere FAILS rather than skips — a
+# skip would read as a pass on exactly the machine that tested nothing.
+#
+# TWO SCRATCH SERVERS, NEVER THE LIVE ONE. The sessionizer calls a bare `tmux`,
+# which means "the server whose pane I am in", so it is only ever run from a pane
+# of the inner server. The outer one exists to hold a real client attached to the
+# inner: without a client there is nothing for a jump to move, and "it switched"
+# could not be told from "it did nothing".
+#
+# NO COLOUR CODES IN HERE. Which shade each name gets is a matter of taste and
+# will be retuned by eye; what may not change is which rule won. So colours are
+# compared with each other, against lines only one rule can have painted.
+set -uo pipefail
+
+HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SESSIONIZER="${TMUX_SESSIONIZER:-$HERE/tmux-sessionizer}"
+if [ ! -x "$SESSIONIZER" ]; then
+  echo "FAIL: no sessionizer at $SESSIONIZER — set TMUX_SESSIONIZER to the one under test" >&2
+  exit 1
+fi
+SESSIONIZER="$(cd -P "$(dirname "$SESSIONIZER")" && pwd)/$(basename "$SESSIONIZER")"
+command -v fzf >/dev/null 2>&1 || { echo "SKIP: no fzf, which is the point of this file"; exit 0; }
+
+# The config file decides everything under test, so nobody's own gets a say, and
+# neither do fzf options inherited from the shell this was started in.
+unset TMUX TMUX_PANE FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND
+export SHELL=/bin/sh
+
+SOCK="colours-e2e-$$-$RANDOM"
+T()     { tmux -L "$SOCK" -f /dev/null "$@"; }
+OUTER() { tmux -L "$SOCK-outer" -f /dev/null "$@"; }
+WORK="$(mktemp -d)"
+cleanup() { OUTER kill-server 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$WORK"; }
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+ok()  { PASS=$((PASS + 1)); }
+bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n        %s\n' "$1" "$2"; }
+
+# Physical, because mktemp answers through a symlink (/var is /private/var here).
+WORK="$(cd -P "$WORK" && pwd)"
+FIX="$WORK/fix"
+CONF="$WORK/config/tmux-sessionizer/tmux-sessionizer.conf"
+mkdir -p "$FIX/plain" "$FIX/study/chemistry/lab" "$FIX/study-old" "$FIX/study/dirs/Acme-folder" \
+         "$WORK/stubs" "$WORK/home" "$(dirname "$CONF")"
+printf '#!/bin/sh\ncat > %s/clipboard\n' "$WORK" > "$WORK/stubs/pbcopy"
+chmod +x "$WORK/stubs/pbcopy"
+
+T new-session -d -s host -c "$FIX/plain" -x 160 -y 45 "sleep 900" \
+  || { echo "could not start scratch server"; exit 1; }
+T set -g default-terminal tmux-256color
+T set -g status off
+live() { T new-session -d -s "$1" -c "$2" "sleep 900"; }
+OUTER new-session -d -x 160 -y 45 "tmux -L $SOCK attach -t host"
+
+until_ok() { local d=$(( $(date +%s) + $1 )); shift
+  while [ "$(date +%s)" -lt "$d" ]; do "$@" && return 0; sleep 0.1; done; return 1; }
+
+# Open the picker in a window of `host` and wait for the list, not merely for the
+# prompt: the directories are walked after the sessions are listed, so the last
+# line in is the sign that every line is.
+start_picker() { # stdin: the rule configuration  -> sets RUN, RC, OUT
+  { printf 'TS_SEARCH_PATHS=(%q)\n' "$FIX/study/dirs"; cat; } > "$CONF"
+  RC="$WORK/rc"; OUT="$WORK/out"; rm -f "$RC" "$OUT" "$WORK/clipboard"
+  T switch-client -t host 2>/dev/null
+  RUN="$(T new-window -P -F '#{pane_id}' -t host: -c "$FIX/plain" \
+    "export PATH='$WORK/stubs':\$PATH HOME='$WORK/home' XDG_CONFIG_HOME='$WORK/config' XDG_CACHE_HOME='$WORK/cache'; \
+     '$SESSIONIZER' 2> '$OUT'; echo \$? > '$RC'")"
+  until_ok 15 listed
+}
+listed()   { T capture-pane -p -t "$RUN" 2>/dev/null | grep -q 'study/dirs/Acme-folder'; }
+finished() { [ -s "$RC" ]; }
+quit()     { T send-keys -t "$RUN" Escape; until_ok 10 finished; }
+current()  { T list-clients -F '#{client_session}'; }
+on()       { [ "$(current)" = "$1" ]; }
+pointing() { T capture-pane -p -t "$RUN" | grep -v '^ ' | grep -qF "[TMUX] $1"; }
+
+# Narrow to one session and wait until the cursor is really on it.
+choose() { # <session> <key>
+  T send-keys -t "$RUN" -l "$1"
+  until_ok 10 pointing "$1" || return 1
+  T send-keys -t "$RUN" "$2"
+  until_ok 10 finished
+}
+
+# What one candidate is painted with: "<background>/<foreground>", or a word when
+# there is no such pair to give:
+#   plain    the terminal's own colours
+#   mixed    the text is not one pair from end to end
+#   ragged   the background stops short of the end of the row
+#   absent   the picker is not offering it
+# `capture-pane -e` writes the escapes tmux itself would send, so the state has to
+# be carried from cell to cell; -N keeps the trailing cells, which is what says
+# the colour runs the whole row.
+paint() { # <candidate text>
+  T capture-pane -e -N -p -t "$RUN" | LC_ALL=C awk -v want="$1" '
+    function sgr(p,   n, a, i) {
+      n = split(p == "" ? "0" : p, a, ";")
+      for (i = 1; i <= n; i++) {
+        if (a[i] == 0) { bg = "-"; fg = "-" }
+        else if (a[i] == 48 || a[i] == 38) {
+          code = a[i + 1] == 5 ? "x" a[i + 2] : a[i + 2] "," a[i + 3] "," a[i + 4]
+          if (a[i] == 48) bg = code; else fg = code
+          i += a[i + 1] == 5 ? 2 : 4
+        }
+        else if (a[i] == 49) bg = "-"
+        else if (a[i] == 39) fg = "-"
+        else if ((a[i] >= 40 && a[i] <= 47) || (a[i] >= 100 && a[i] <= 107)) bg = a[i]
+        else if ((a[i] >= 30 && a[i] <= 37) || (a[i] >= 90 && a[i] <= 97)) fg = a[i]
+      }
+    }
+    BEGIN { bg = fg = "-"; esc = "\033" }
+    {
+      text = ""; cells = 0; line = $0
+      while (line != "") {
+        if (match(line, "^" esc "\\[[0-9;:]*m")) {
+          sgr(substr(line, 3, RLENGTH - 3)); line = substr(line, RLENGTH + 1); continue
+        }
+        if (match(line, "^" esc "[()].") || match(line, "^[\016\017]")) {
+          line = substr(line, RLENGTH + 1); continue
+        }
+        text = text substr(line, 1, 1); cellbg[++cells] = bg; cellfg[cells] = fg
+        line = substr(line, 2)
+      }
+      at = index(text, want)
+      if (!at) next
+      rest = substr(text, at + length(want))
+      if (rest !~ /^ *$/) next
+      verdict = cellbg[at] "/" cellfg[at]
+      for (i = at; i < at + length(want); i++)
+        if (cellbg[i] "/" cellfg[i] != verdict) verdict = "mixed"
+      # The last column or two belong to the scrollbar and the border.
+      far = cells >= 150 ? cellbg[150] : "-"
+      if (verdict != "mixed" && far != cellbg[at]) verdict = "ragged"
+      print (verdict == "-/-" ? "plain" : verdict)
+      found = 1; exit
+    }
+    END { if (!found) print "absent" }'
+}
+# Dressed means BOTH halves were chosen: a background alone leaves the text to
+# whatever the theme uses, which is how white ends up on yellow.
+dressed() { case "$1" in plain | mixed | ragged | absent | -/* | */-) return 1 ;; */*) return 0 ;; esac; return 1; }
+is_plain() { # <test name> <candidate>
+  local got; got="$(paint "$2")"
+  if [ "$got" = plain ]; then ok; else bad "$1" "'$2' is painted: $got"; fi; }
+is_like() { # <test name> <candidate> <a pair paint() gave>
+  local got; got="$(paint "$2")"
+  if dressed "$got" && [ "$got" = "$3" ]; then ok; else bad "$1" "'$2' is painted: $got, wanted: $3"; fi; }
+
+# `000-cursor` sorts first, so the cursor rests there: fzf paints the row it is on
+# with colours of its own, which would pass for a rule's on any line under test.
+for s in 000-cursor Acme Acme-api-42-login Acme-api-2 acme-old MyAcme; do live "$s" "$FIX/plain"; done
+
+# --------------------------------------------------------------------------
+# No rules: the picker as it always was.
+# --------------------------------------------------------------------------
+if start_picker </dev/null; then ok; else bad "the picker draws" "pane: [$(T capture-pane -p -t "$RUN")]"; fi
+if choose Acme-api-2 Enter && until_ok 10 on Acme-api-2; then ok
+else bad "Enter jumps to a plain session" "client is on: [$(current)]"; fi
+
+start_picker </dev/null
+if choose Acme-api-2 C-y && [ "$(cat "$WORK/clipboard")" = "$FIX/plain" ]; then ok
+else bad "ctrl-y copies a plain session's path" "clipboard: [$(cat "$WORK/clipboard" 2>/dev/null)]"; fi
+
+# --------------------------------------------------------------------------
+# Name rules: anchored at the start of the name, and case-sensitive.
+# --------------------------------------------------------------------------
+start_picker <<'RULES'
+TS_COLOUR_RULES=("name:Acme:blue")
+RULES
+blue="$(paint '[TMUX] Acme')"
+if dressed "$blue"; then ok; else bad "a name rule colours the session named exactly that" "painted: $blue"; fi
+is_like  "a name rule colours a session starting with it" '[TMUX] Acme-api-42-login' "$blue"
+is_like  "a name rule colours every such session" '[TMUX] Acme-api-2' "$blue"
+is_plain "a name rule is case-sensitive" '[TMUX] acme-old'
+is_plain "a name rule is anchored at the start" '[TMUX] MyAcme'
+is_plain "a directory is never coloured" "$FIX/study/dirs/Acme-folder"
+quit
+
+# --------------------------------------------------------------------------
+# Path rules: at or under the root, whatever the session is called.
+# --------------------------------------------------------------------------
+live atrium     "$FIX/study"
+live beaker     "$FIX/study/chemistry"
+live pipette    "$FIX/study/chemistry/lab"
+live annex      "$FIX/study-old"
+live Acme-notes "$FIX/study/chemistry"
+ln -s "$FIX/study" "$FIX/shortcut"
+
+start_picker <<RULES
+TS_COLOUR_RULES=("path:$FIX/study/:orange")
+RULES
+orange="$(paint '[TMUX] atrium')"
+if dressed "$orange"; then ok; else bad "a path rule colours a session at its root" "painted: $orange"; fi
+is_like  "a path rule colours a session under its root" '[TMUX] pipette' "$orange"
+is_plain "a path rule stops at a folder boundary" '[TMUX] annex'
+is_plain "a directory under a path rule is not coloured" "$FIX/study/dirs/Acme-folder"
+quit
+
+# A root is a directory, not a spelling of one: ~ has not been expanded inside
+# quotes, and a link is the folder it leads to.
+ln -s "$FIX/study" "$WORK/home/study"
+start_picker <<'RULES'
+TS_COLOUR_RULES=("path:~/study:orange")
+RULES
+is_like "a path rule may start with ~ and lead through a link" '[TMUX] atrium' "$orange"
+quit
+
+# --------------------------------------------------------------------------
+# Precedence. Of each pair the more specific rule is listed first in one case and
+# last in the other, so neither "the first wins" nor "the last wins" can pass.
+# --------------------------------------------------------------------------
+start_picker <<RULES
+TS_COLOUR_RULES=(
+    "name:Acme-api:green"
+    "name:Acme:blue"
+    "path:$FIX/study:orange"
+    "path:$FIX/study/chemistry:red"
+)
+RULES
+green="$(paint '[TMUX] Acme-api-2')"
+red="$(paint '[TMUX] beaker')"
+is_like "a shorter name rule still colours the rest" '[TMUX] Acme' "$blue"
+if dressed "$green" && [ "$green" != "$blue" ]; then ok
+else bad "the longest name rule wins" "painted: $green, the shorter rule's is $blue"; fi
+is_like "a shallower path rule still colours the rest" '[TMUX] atrium' "$orange"
+if dressed "$red" && [ "$red" != "$orange" ]; then ok
+else bad "the deepest path rule wins" "painted: $red, the shallower rule's is $orange"; fi
+is_like "a name rule beats a path rule, however deep" '[TMUX] Acme-notes' "$blue"
+quit
+
+# --------------------------------------------------------------------------
+# The palette, and what is not in it.
+# --------------------------------------------------------------------------
+NAMES="black red green yellow blue magenta cyan white orange"
+for c in $NAMES; do live "hue-$c" "$FIX/plain"; done
+live Initech "$FIX/study"
+start_picker <<RULES
+TS_COLOUR_RULES=(
+    $(for c in $NAMES; do printf '"name:hue-%s:%s" ' "$c" "$c"; done)
+    "name:Initech:mauve"
+    "name::red" "path::red" "name:MyAcme" "shape:MyAcme:red" "" "red"
+    "path:$FIX/study:orange"
+)
+RULES
+pairs="$(for c in $NAMES; do paint "[TMUX] hue-$c"; done)"
+if [ "$(printf '%s\n' "$pairs" | while read -r p; do dressed "$p" && echo "$p"; done | sort -u | wc -l)" -eq 9 ]; then ok
+else bad "every colour in the palette is drawn, and no two alike" "pairs: [$(echo $pairs)]"; fi
+is_plain "an unknown colour leaves its line plain" '[TMUX] Initech'
+is_plain "a rule that cannot be read is skipped" '[TMUX] MyAcme'
+is_like  "a rule that cannot be read costs the others nothing" '[TMUX] atrium' "$orange"
+quit
+for c in $NAMES; do T kill-session -t "=hue-$c"; done
+
+# --------------------------------------------------------------------------
+# The rule command: more rules in the same format, and never in the way.
+# --------------------------------------------------------------------------
+cat > "$WORK/stubs/acme-colours" <<'STUB'
+#!/bin/sh
+# The last line has no newline: printf-built output often lacks one.
+printf '# rules for the lab\n\nname:%s:green\nname:Acme:red' "$1"
+STUB
+cat > "$WORK/stubs/broken-colours" <<'STUB'
+#!/bin/sh
+echo "name:MyAcme:green"
+echo "broken-colours: cannot reach the lab" >&2
+exit 3
+STUB
+cat > "$WORK/stubs/stuck-colours" <<'STUB'
+#!/bin/sh
+echo "name:MyAcme:green"
+exec sleep 20
+STUB
+chmod +x "$WORK/stubs"/*-colours
+
+start_picker <<'RULES'
+TS_COLOUR_RULES_COMMAND="acme-colours 'MyAcme'"
+RULES
+is_like "a rule command is enough on its own" '[TMUX] MyAcme' "$green"
+is_like "a last line without a newline still counts" '[TMUX] Acme' "$red"
+quit
+
+start_picker <<'RULES'
+TS_COLOUR_RULES=("name:Acme:blue")
+TS_COLOUR_RULES_COMMAND="acme-colours MyAcme"
+RULES
+is_like "a rule command adds to the static rules" '[TMUX] MyAcme' "$green"
+is_like "of two rules with one value, the static one wins" '[TMUX] Acme' "$blue"
+quit
+
+# Reading a path rule must not move the command somewhere else first.
+start_picker <<RULES
+TS_COLOUR_RULES=("path:$FIX/study:orange" "path:study:red")
+TS_COLOUR_RULES_COMMAND='[ "\$PWD" = "$FIX/plain" ] && echo name:MyAcme:green'
+RULES
+is_like "the rule command runs where the picker was opened" '[TMUX] MyAcme' "$green"
+is_like "a path rule that is not absolute is skipped" '[TMUX] atrium' "$orange"
+quit
+
+for broken in broken-colours no-such-colours 'acme-colours "MyAcme' stuck-colours; do
+  if start_picker <<RULES
+TS_COLOUR_RULES=("name:Acme:blue")
+TS_COLOUR_RULES_COMMAND='$broken'
+RULES
+  then ok; else bad "the picker survives [$broken]" "it never listed anything"; fi
+  is_like  "the static rules outlive [$broken]" '[TMUX] Acme-api-2' "$blue"
+  is_plain "no rule is taken from [$broken]" '[TMUX] MyAcme'
+  if [ ! -s "$OUT" ] && ! T capture-pane -p -t "$RUN" | grep -qi 'cannot reach\|not found\|unexpected'; then ok
+  else bad "nothing is said about [$broken]" "stderr: [$(cat "$OUT")]"; fi
+  if choose Acme-api-2 Enter && until_ok 10 on Acme-api-2; then ok
+  else bad "the picker still jumps after [$broken]" "client is on: [$(current)]"; fi
+done
+
+# --------------------------------------------------------------------------
+# A coloured line is only dressed: what it hands back is the plain one.
+# --------------------------------------------------------------------------
+RULES_FOR_BOTH="TS_COLOUR_RULES=('name:Acme:blue' 'path:$FIX/study:orange')"
+start_picker <<<"$RULES_FOR_BOTH"
+is_like "the line about to be chosen is coloured" '[TMUX] pipette' "$orange"
+if choose pipette Enter && until_ok 10 on pipette; then ok
+else bad "Enter on a coloured line jumps to that session" "client is on: [$(current)]"; fi
+
+start_picker <<<"$RULES_FOR_BOTH"
+if choose Acme-notes C-y && [ "$(cat "$WORK/clipboard" 2>/dev/null)" = "$FIX/study/chemistry" ]; then ok
+else bad "ctrl-y on a coloured line copies that session's path" "clipboard: [$(cat "$WORK/clipboard" 2>/dev/null)]"; fi
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
