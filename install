@@ -81,17 +81,11 @@ fi
 # claude package's .stow-local-ignore keeps stow from linking settings.json;
 # statusline-pace.py IS stowed normally by the loop above. Repo is the source of
 # truth here; `claude-settings-sync` pushes local changes back the other way.
-claude_src="claude/.claude/settings.json"
-claude_dst="$TARGET/.claude/settings.json"
-if [ -f "$claude_src" ]; then
-  mkdir -p "$TARGET/.claude"
-  if [ -e "$claude_dst" ] && ! cmp -s "$claude_src" "$claude_dst"; then
-    mv "$claude_dst" "$claude_dst.bak.$ts"
-    echo "backed up existing $claude_dst -> $claude_dst.bak.$ts"
-  fi
-  cp "$claude_src" "$claude_dst"
-  echo "copied: $claude_src -> $claude_dst"
-fi
+# It also keeps what only this machine has: autoMode and the identity-gate hooks,
+# which are private and so not in the repo to copy. A failure here is reported and
+# not fatal, like a package that does not stow.
+DOTFILES="$DOTFILES_DIR" bin/.local/bin/claude-settings-sync --install \
+  || echo "WARN: Claude settings.json was not installed; the live file is unchanged." >&2
 
 # Obsidian: each vault's .obsidian config + pinned community-plugin binaries are
 # COPY-managed (not stowed). The vaults live in the iCloud container, where

@@ -25,7 +25,7 @@ symlink … for settings.json"* error). So `settings.json` is **copied** in by
 
 `./install` treats the repo as the source of truth: on install it backs up any
 *differing* live `settings.json` to `settings.json.bak.<ts>`, then copies the
-repo's version in.
+repo's version in, keeping the machine-only parts described below.
 
 ## Syncing changes back
 
@@ -33,10 +33,23 @@ Because the copy flows repo → machine, changing a setting at runtime (a `/mode
 switch, a newly-enabled plugin) leaves the repo stale. Pull it back with:
 
 ```bash
-claude-settings-sync    # copies ~/.claude/settings.json → this repo, shows the diff
+claude-settings-sync    # ~/.claude/settings.json → this repo, shows the diff
 ```
 
 then review and `git commit`. (`claude-settings-sync` lives in the `bin` package.)
+
+### What never crosses
+
+This repo is public, and the live file holds two things that are not. The sync
+drops both, and `./install` keeps whatever the machine already has:
+
+| part | why it stays on the machine |
+|---|---|
+| `autoMode` | Names private repos and what they guard. It has to live in the user settings: Claude Code does not read it from a project's `.claude/settings.local.json` |
+| `identity-gate` hooks | Written by `identity apply`, with absolute paths and account names in their arguments |
+
+On a new machine `identity apply` writes its hooks again. `autoMode` has no other
+copy, so carry it over by hand.
 
 ## Work seats (`work-seat/`)
 
@@ -72,7 +85,5 @@ every `/model` switch made in that seat.
 `~/.claude/settings.local.json` — machine-local `permissions.allow` entries
 (local paths, per-machine sudo rules). Deliberately never committed.
 
-The `statusLine` command uses an absolute path
-(`/Users/th3g3ntleman/.claude/statusline-pace.py`) — fine as long as every machine
-shares that home. On a machine with a different username, edit that one line and
-`claude-settings-sync` will surface it in the diff.
+The `statusLine` command and the hooks use `$HOME`, so the tracked file carries no
+username.

@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Tests for claude-settings-sync: what may cross between the live settings.json
+# and the published copy, in each direction. Scratch HOME and scratch repo; the
+# real ones are never touched.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SYNC="$HERE/claude-settings-sync"
+WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+export HOME="$WORK/home" DOTFILES="$WORK/repo"
+LIVE="$HOME/.claude/settings.json"
+REPO="$DOTFILES/claude/.claude/settings.json"
+mkdir -p "$(dirname "$LIVE")" "$(dirname "$REPO")"
+git init -q "$DOTFILES"
+
+pass=0; fail=0
+ok()  { pass=$((pass+1)); }
+bad() { fail=$((fail+1)); printf 'FAIL: %s\n      %s\n' "$1" "${2:-}"; }
+is()  { # <what> <jq expression> <file>
+  if jq -e "$2" "$3" >/dev/null 2>&1; then ok; else bad "$1" "$(jq -c . "$3" 2>&1 | head -c 400)"; fi
+}
+backups() { find "$HOME/.claude" -name 'settings.json.bak.*' | wc -l | tr -d ' '; }
+
+live_fixture() {
+  cat > "$LIVE" <<'J'
+{
+  "model": "live-model",
+  "hooks": {
+    "SessionStart": [{"hooks": [{"type": "command", "command": "track"}]}],
+    "PreToolUse": [
+      {"matcher": "Bash", "hooks": [{"type": "command", "command": "/Users/someone/.local/bin/identity-gate destruction --tool x"}]},
+      {"matcher": "Edit", "hooks": [
+        {"type": "command", "command": "mine"},
+        {"type": "command", "command": "/Users/someone/.local/bin/identity-gate other"}
+      ]}
+    ]
+  },
+  "autoMode": {"soft_deny": ["private rule"]}
+}
+J
+  chmod 600 "$LIVE"
+}
+
+# --- machine -> repo -------------------------------------------------------
+live_fixture
+"$SYNC" >/dev/null 2>&1 || bad "sync exits cleanly" "rc=$?"
+is "a portable setting is synced"             '.model == "live-model"' "$REPO"
+is "autoMode stays on the machine"            'has("autoMode") | not' "$REPO"
+is "no identity-gate hook is published"       '[.. | .command? // empty | select(contains("identity-gate"))] == []' "$REPO"
+is "a hook beside a gate survives"            '.hooks.PreToolUse == [{"matcher":"Edit","hooks":[{"type":"command","command":"mine"}]}]' "$REPO"
+is "unrelated hooks survive"                  '.hooks.SessionStart[0].hooks[0].command == "track"' "$REPO"
+is "the live file is not modified by a sync"  'has("autoMode") and (.hooks.PreToolUse | length == 2)' "$LIVE"
+
+# Private keys differing is the normal state, and not something to report.
+if "$SYNC" 2>&1 | grep -q 'already in sync'; then ok; else bad "a second sync has nothing to do"; fi
+
+# An event whose only hook was a gate leaves no empty husk behind.
+printf '%s' '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/x/identity-gate destruction"}]}]}}' > "$LIVE"
+"$SYNC" >/dev/null 2>&1
+is "a file with only gates publishes no hooks key" '. == {}' "$REPO"
+
+# Unreadable live settings must not truncate the published copy.
+printf '{"model":"kept"}' > "$REPO"; printf '{ broken' > "$LIVE"
+if "$SYNC" >/dev/null 2>&1; then bad "an unparseable live file fails"; else ok; fi
+is "and leaves the repo copy alone" '.model == "kept"' "$REPO"
+
+# --- repo -> machine -------------------------------------------------------
+live_fixture
+printf '%s' '{"model":"repo-model","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"track2"}]}]}}' > "$REPO"
+"$SYNC" --install >/dev/null 2>&1 || bad "install exits cleanly" "rc=$?"
+is "the repo wins on a portable setting"      '.model == "repo-model"' "$LIVE"
+is "the repo wins on a portable hook"         '[.hooks.SessionStart[].hooks[].command] == ["track2"]' "$LIVE"
+is "the machine keeps its autoMode"           '.autoMode.soft_deny == ["private rule"]' "$LIVE"
+is "the machine keeps its gates, with matchers" '[.hooks.PreToolUse[] | .matcher] == ["Bash","Edit"]' "$LIVE"
+is "a live hook that is not a gate is not kept" '[.. | .command? // empty | select(. == "mine")] == []' "$LIVE"
+if [ "$(backups)" = 1 ]; then ok; else bad "a differing live file is backed up" "$(backups) backups"; fi
+if [ "$(stat -f %Lp "$LIVE" 2>/dev/null || stat -c %a "$LIVE")" = 600 ]; then ok; else bad "the live file stays private"; fi
+
+"$SYNC" --install >/dev/null 2>&1
+if [ "$(backups)" = 1 ]; then ok; else bad "a second install changes nothing" "$(backups) backups"; fi
+
+printf '{ broken' > "$LIVE"
+if "$SYNC" --install >/dev/null 2>&1; then bad "an unparseable live file fails the install"; else ok; fi
+if [ "$(cat "$LIVE")" = '{ broken' ]; then ok; else bad "and is left for a human to look at"; fi
+
+rm -f "$LIVE"
+"$SYNC" --install >/dev/null 2>&1
+is "a fresh machine gets the repo's copy" '.model == "repo-model"' "$LIVE"
+
+"$SYNC" --nonsense >/dev/null 2>&1
+if [ $? = 2 ]; then ok; else bad "an unknown argument is refused"; fi
+
+echo "$pass passed, $fail failed"
+[ "$fail" -eq 0 ]

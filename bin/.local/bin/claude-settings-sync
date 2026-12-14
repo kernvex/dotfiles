@@ -1,28 +1,103 @@
 #!/usr/bin/env bash
-# Pull runtime changes to ~/.claude/settings.json back into the dotfiles repo,
-# then show the diff so you can review and commit.
+# Move settings.json between the machine and the dotfiles repo, without moving
+# what belongs to only one of them.
 #
-# Counterpart to ./install, which copies the repo's settings.json ONTO the
-# machine. settings.json is copy-managed (not symlinked) because Claude Code
-# atomically rewrites it — see claude/README.md.
+#   claude-settings-sync             live -> repo, then show the diff to review
+#   claude-settings-sync --install   repo -> live, what ./install runs
+#
+# settings.json is copy-managed (not symlinked) because Claude Code atomically
+# rewrites it — see claude/README.md.
+#
+# The live file holds two things the repo must not, because the repo is public:
+#   autoMode              names private repos and what they guard
+#   identity-gate hooks   written per machine by `identity apply`, with absolute
+#                         paths and account names in their arguments
+# A sync drops both. An install keeps whatever the machine already has, since
+# the repo no longer carries a copy to put back.
 set -euo pipefail
 
 DOTFILES="${DOTFILES:-$HOME/kernvex/dotfiles}"
-src="$HOME/.claude/settings.json"
-dst="$DOTFILES/claude/.claude/settings.json"
+live="$HOME/.claude/settings.json"
+repo="$DOTFILES/claude/.claude/settings.json"
 
-[ -f "$src" ] || { echo "no $src to sync" >&2; exit 1; }
-mkdir -p "$(dirname "$dst")"
+# shellcheck disable=SC2016  # $live is jq's, not the shell's
+JQ_DEFS='
+  def is_gate: (.command? // "") | contains("identity-gate");
+  # Keep only the hooks matching f, and no empty group, event or key after it.
+  def keep_hooks(f):
+    if has("hooks") then
+      .hooks |= (map_values(map(.hooks |= map(select(f))) | map(select(.hooks != [])))
+                 | with_entries(select(.value != [])))
+      | if .hooks == {} then del(.hooks) else . end
+    else . end;
+  def portable: del(.autoMode) | keep_hooks(is_gate | not);
+  def with_private($live):
+    portable
+    | if $live | has("autoMode") then .autoMode = $live.autoMode else . end
+    | reduce (($live | keep_hooks(is_gate) | .hooks // {}) | to_entries[]) as $e
+        (.; .hooks[$e.key] += $e.value);
+'
 
-if cmp -s "$src" "$dst"; then
-  echo "settings.json already in sync with the repo — nothing to do."
-  exit 0
-fi
+tmp=""
+trap '[ -z "$tmp" ] || rm -f "$tmp"' EXIT
 
-cp "$src" "$dst"
-echo "synced: $src -> $dst"
-echo
-git -C "$DOTFILES" --no-pager diff -- claude/.claude/settings.json || true
-echo
-echo "Review the diff, then commit:"
-echo "  git -C \"$DOTFILES\" add claude/.claude/settings.json && git -C \"$DOTFILES\" commit"
+need_jq() {
+  command -v jq >/dev/null 2>&1 || { echo "claude-settings-sync needs jq (brew install jq)" >&2; exit 1; }
+}
+same_json() { [ -f "$2" ] && cmp -s <(jq -S . "$1") <(jq -S . "$2"); }
+
+sync_to_repo() {
+  [ -f "$live" ] || { echo "no $live to sync" >&2; exit 1; }
+  need_jq
+  mkdir -p "$(dirname "$repo")"
+  tmp="$(mktemp)"
+  jq "$JQ_DEFS portable" "$live" > "$tmp"
+
+  if same_json "$tmp" "$repo"; then
+    echo "settings.json already in sync with the repo — nothing to do."
+    return
+  fi
+
+  cat "$tmp" > "$repo"
+  echo "synced: $live -> $repo (without autoMode and the identity-gate hooks)"
+  echo
+  git -C "$DOTFILES" --no-pager diff -- claude/.claude/settings.json || true
+  echo
+  echo "Review the diff, then commit:"
+  echo "  git -C \"$DOTFILES\" add claude/.claude/settings.json && git -C \"$DOTFILES\" commit"
+}
+
+install_to_machine() {
+  [ -f "$repo" ] || { echo "no $repo to install" >&2; exit 1; }
+  mkdir -p "$(dirname "$live")"
+  # Nothing to preserve, and a fresh machine may not have jq yet.
+  if [ ! -f "$live" ]; then
+    cp "$repo" "$live"
+    chmod 600 "$live"
+    echo "copied: $repo -> $live"
+    return
+  fi
+
+  need_jq
+  # Beside the target, so the final rename is atomic. mktemp makes it 0600.
+  tmp="$(mktemp "$live.tmp.XXXXXX")"
+  jq --slurpfile live "$live" "$JQ_DEFS with_private(\$live[0])" "$repo" > "$tmp"
+
+  if same_json "$tmp" "$live"; then
+    echo "unchanged: $live"
+    return
+  fi
+
+  local bak
+  bak="$live.bak.$(date +%Y%m%d-%H%M%S)"
+  cp -p "$live" "$bak"
+  echo "backed up existing $live -> $bak"
+  mv "$tmp" "$live"
+  echo "installed: $repo -> $live (kept this machine's autoMode and identity-gate hooks)"
+}
+
+case "${1:-}" in
+  "")        sync_to_repo ;;
+  --install) install_to_machine ;;
+  *)         echo "usage: claude-settings-sync [--install]" >&2; exit 2 ;;
+esac
