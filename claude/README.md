@@ -48,6 +48,9 @@ drops both, and `./install` keeps whatever the machine already has:
 | `autoMode` | Names private repos and what they guard. It has to live in the user settings: Claude Code does not read it from a project's `.claude/settings.local.json` |
 | `identity-gate` hooks | Written by `identity apply`, with absolute paths and account names in their arguments |
 
+Only those two are dropped. If anything else in the file names this machine's home
+directory, the sync publishes it and prints a warning with the lines.
+
 On a new machine `identity apply` writes its hooks again. `autoMode` has no other
 copy, so carry it over by hand.
 

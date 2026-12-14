@@ -64,6 +64,20 @@ printf '{"model":"kept"}' > "$REPO"; printf '{ broken' > "$LIVE"
 if "$SYNC" >/dev/null 2>&1; then bad "an unparseable live file fails"; else ok; fi
 is "and leaves the repo copy alone" '.model == "kept"' "$REPO"
 
+# An empty file is valid input to jq and yields nothing, which is worse than an error.
+: > "$LIVE"
+if "$SYNC" >/dev/null 2>&1; then bad "an empty live file fails"; else ok; fi
+is "and the repo copy survives it" '.model == "kept"' "$REPO"
+
+# Claude ignores a matcher with no hooks; it must not break the sync.
+printf '%s' '{"hooks":{"PreToolUse":[{"matcher":"Bash"}]}}' > "$LIVE"
+if "$SYNC" >/dev/null 2>&1; then ok; else bad "a hook group with no hooks array is tolerated"; fi
+
+# A home path anywhere else is not dropped, since it may be wanted, but is said out loud.
+printf '{"statusLine":{"command":"%s/x"}}' "$HOME" > "$LIVE"
+if "$SYNC" 2>&1 >/dev/null | grep -q 'WARNING.*home'; then ok; else bad "a home path in the published copy is warned about"; fi
+if "$SYNC" 2>&1 >/dev/null | grep -q 'WARNING.*home'; then ok; else bad "and again while it is still there"; fi
+
 # --- repo -> machine -------------------------------------------------------
 live_fixture
 printf '%s' '{"model":"repo-model","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"track2"}]}]}}' > "$REPO"
@@ -82,6 +96,13 @@ if [ "$(backups)" = 1 ]; then ok; else bad "a second install changes nothing" "$
 printf '{ broken' > "$LIVE"
 if "$SYNC" --install >/dev/null 2>&1; then bad "an unparseable live file fails the install"; else ok; fi
 if [ "$(cat "$LIVE")" = '{ broken' ]; then ok; else bad "and is left for a human to look at"; fi
+
+live_fixture; cp "$REPO" "$WORK/keep"; : > "$REPO"
+if "$SYNC" --install >/dev/null 2>&1; then bad "an empty repo copy fails the install"; else ok; fi
+is "and the live file survives it" '.model == "live-model" and has("autoMode")' "$LIVE"
+rm -f "$LIVE"
+if "$SYNC" --install >/dev/null 2>&1 || [ -e "$LIVE" ]; then bad "an empty repo copy is not installed on a fresh machine"; else ok; fi
+cp "$WORK/keep" "$REPO"
 
 rm -f "$LIVE"
 "$SYNC" --install >/dev/null 2>&1

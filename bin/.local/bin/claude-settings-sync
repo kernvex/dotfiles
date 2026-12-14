@@ -26,7 +26,7 @@ JQ_DEFS='
   # Keep only the hooks matching f, and no empty group, event or key after it.
   def keep_hooks(f):
     if has("hooks") then
-      .hooks |= (map_values(map(.hooks |= map(select(f))) | map(select(.hooks != [])))
+      .hooks |= (map_values(map(.hooks |= ((. // []) | map(select(f)))) | map(select(.hooks != [])))
                  | with_entries(select(.value != [])))
       | if .hooks == {} then del(.hooks) else . end
     else . end;
@@ -44,17 +44,31 @@ trap '[ -z "$tmp" ] || rm -f "$tmp"' EXIT
 need_jq() {
   command -v jq >/dev/null 2>&1 || { echo "claude-settings-sync needs jq (brew install jq)" >&2; exit 1; }
 }
+# An empty file is valid input to jq and yields nothing, so a plain parse check
+# would let it overwrite the other side with nothing.
+need_settings() { # <file>
+  jq -se 'length == 1 and (.[0] | type == "object")' "$1" >/dev/null 2>&1 \
+    || { echo "$1 is not a JSON object; nothing was changed" >&2; exit 1; }
+}
+# Only the two known private parts are dropped. Anything else naming this home
+# directory is published as written, so it is said out loud.
+warn_home_paths() {
+  grep -nF "$HOME" "$repo" >&2 || return 0
+  echo "WARNING: the lines above put this machine's home path in a public repo; use \$HOME where the setting allows it" >&2
+}
 same_json() { [ -f "$2" ] && cmp -s <(jq -S . "$1") <(jq -S . "$2"); }
 
 sync_to_repo() {
   [ -f "$live" ] || { echo "no $live to sync" >&2; exit 1; }
   need_jq
+  need_settings "$live"
   mkdir -p "$(dirname "$repo")"
   tmp="$(mktemp)"
   jq "$JQ_DEFS portable" "$live" > "$tmp"
 
   if same_json "$tmp" "$repo"; then
     echo "settings.json already in sync with the repo — nothing to do."
+    warn_home_paths
     return
   fi
 
@@ -62,13 +76,14 @@ sync_to_repo() {
   echo "synced: $live -> $repo (without autoMode and the identity-gate hooks)"
   echo
   git -C "$DOTFILES" --no-pager diff -- claude/.claude/settings.json || true
+  warn_home_paths
   echo
   echo "Review the diff, then commit:"
   echo "  git -C \"$DOTFILES\" add claude/.claude/settings.json && git -C \"$DOTFILES\" commit"
 }
 
 install_to_machine() {
-  [ -f "$repo" ] || { echo "no $repo to install" >&2; exit 1; }
+  [ -s "$repo" ] || { echo "no $repo to install, or it is empty" >&2; exit 1; }
   mkdir -p "$(dirname "$live")"
   # Nothing to preserve, and a fresh machine may not have jq yet.
   if [ ! -f "$live" ]; then
@@ -79,6 +94,8 @@ install_to_machine() {
   fi
 
   need_jq
+  need_settings "$repo"
+  need_settings "$live"
   # Beside the target, so the final rename is atomic. mktemp makes it 0600.
   tmp="$(mktemp "$live.tmp.XXXXXX")"
   jq --slurpfile live "$live" "$JQ_DEFS with_private(\$live[0])" "$repo" > "$tmp"
