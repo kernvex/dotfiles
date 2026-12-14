@@ -29,7 +29,7 @@ Requires `stow` (`brew install stow`). The wider machine bootstrap — Homebrew,
 | `starship` | `~/.config/starship.toml` |
 | `wezterm` | `~/.config/wezterm` |
 | `tmux` | `~/.tmux.conf`, `~/.tmux-cht-*` |
-| `tmux-sessionizer-config` | `~/.config/tmux-sessionizer` |
+| `tmux-sessionizer-config` | `~/.config/tmux-sessionizer` (search paths, and the rules for which sessions the picker draws on a colour). A machine may supply more rules of its own in `~/.config/tmux-sessionizer/colour-rules`, an executable file that prints them one per line; it is machine-local and **never committed**. `tmux-sessionizer.conf` documents the format. |
 | `bin` | `~/.local/bin` (scripts + the tmux-sessionizer symlink) |
 | `atuin` | `~/.config/atuin` |
 | `git` | `~/.gitconfig` |
