@@ -141,13 +141,13 @@ is_unlike "orange is not green" hue-orange hue-green
 is_unlike "green is not white" hue-green hue-white
 is_unlike "white is not plain" hue-white bare
 is_like   "a session neither speaks for is plain" personal bare
-LISTING="$(screen)"
+BEFORE="$(screen)"
 said_nothing "with a file that works"
 
 # --------------------------------------------------------------------------
 # Without it: this repo's own rule alone, and the same list, word for word.
 # --------------------------------------------------------------------------
-same_listing() { [ "$(screen)" = "$LISTING" ]; }
+same_screen() { [ "$(screen)" = "$BEFORE" ]; }
 no_file()      { rm -f "$RULES_FILE"; }
 failing_file() {
   cat > "$RULES_FILE" <<'STUB'
@@ -173,7 +173,7 @@ for state in no_file failing_file file_that_may_not_run; do
   for s in annex personal Acme Acme-api-2 Globex; do
     is_like "$s is plain, $when" "$s" bare
   done
-  if until_ok 5 same_listing; then ok
+  if until_ok 5 same_screen; then ok
   else bad "the list reads the same, $when" "pane: [$(screen)]"; fi
   said_nothing "$when"
 done
