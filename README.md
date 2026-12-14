@@ -122,6 +122,29 @@ changes nothing without `--apply`, because these workspaces are not under git.
 
 Rationale in [`docs/adr/0005-teach-lessons-go-fullscreen-without-forking-the-skill.md`](docs/adr/0005-teach-lessons-go-fullscreen-without-forking-the-skill.md).
 
+## Links open in the folder's browser
+
+The default browser is Safari, where nothing is signed in. A link opened on purpose
+goes to the browser identity of the folder it came from, through
+`identity browser open`. Without the private `identity` repo, every path here falls
+back to the system default.
+
+| You | What routes it |
+|---|---|
+| type `o <url>` in fish | the abbreviation in `config.fish` |
+| press `prefix+u` in tmux | `tmux-open-url`, picking from the pane |
+| press `gx` in Neovim | `links.lua`, by the file's folder |
+| click a link in WezTerm | the `open-uri` handler in `wezterm.lua`, through `tmux-open-url --click`. In a tmux split the active pane's folder decides |
+| run a tool that opens a page itself: `gh`, `gcloud`, `az`, `aws`, Claude Code | `$BROWSER`, set to `browse-here`, by the folder the tool runs in |
+
+`$BROWSER` comes from `config.fish` in terminals, and from a login item
+(`macos/browser-env.sh`) in apps started from the Dock.
+
+When `identity` refuses a folder, the link is shown or copied and nothing opens. Two
+limits: redirecting a Python tool's stderr (`gcloud auth login 2>log`) lets a refusal
+reach Safari, and Vite's `--open` reads `$BROWSER` as an app name, so run it under
+`env -u BROWSER`.
+
 ## Claude global rules
 
 `claude/.claude/CLAUDE.md` → `~/.claude/CLAUDE.md` is read at the start of every

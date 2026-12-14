@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Tests for browse-here, the command $BROWSER names.
+#
+#   ./test-browse-here     exit 0 = pass
+#
+# Hermetic: HOME is a fixture whose .local/bin holds recording stand-ins for
+# `identity` and `open`, and PATH is the bare one launchd gives a GUI app. No
+# browser opens.
+set -uo pipefail
+
+HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SUT="$HERE/browse-here"
+[ -x "$SUT" ] || { echo "cannot find browse-here beside this test"; exit 1; }
+
+WORK="$(cd -P "$(mktemp -d)" && pwd)"
+trap 'rm -rf "$WORK"' EXIT
+FAKE="$WORK/home"; LOG="$WORK/log"; DIR="$WORK/project"
+mkdir -p "$FAKE/.local/bin" "$DIR"
+PASS=0; FAIL=0
+
+stub_open() {
+  printf '#!/bin/sh\necho "open|$*" >> "%s"\n' "$LOG" > "$FAKE/.local/bin/open"
+  chmod +x "$FAKE/.local/bin/open"
+}
+# identity: accepts | refuses | absent
+stub_identity() {
+  rm -f "$FAKE/.local/bin/identity"
+  [ "$1" = absent ] && return
+  { printf '#!/bin/sh\necho "identity|$PWD|$*" >> "%s"\n' "$LOG"
+    [ "$1" = refuses ] && printf 'echo "error: run identity browser set acme" >&2\nexit 1\n'
+  } > "$FAKE/.local/bin/identity"
+  chmod +x "$FAKE/.local/bin/identity"
+}
+bare() { ( cd "$DIR" && env -i HOME="$FAKE" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@" ); }
+
+check() { # <description> <want> <got>
+  if [ "$2" = "$3" ]; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1)); printf '  FAIL  %s\n        want: %s\n        got:  %s\n' "$1" "$2" "$3"
+  fi
+}
+calls() { cat "$LOG" 2>/dev/null; : > "$LOG"; }
+
+stub_open; : > "$LOG"
+URL='https://example.com/oauth?state=a&code=b#x'
+
+stub_identity accepts
+bare "$SUT" "$URL"; check "a url: exit status" 0 $?
+check "a url goes to identity, from the caller's folder, untouched" \
+  "identity|$DIR|browser open -- $URL" "$(calls)"
+
+bare "$SUT" 'mailto:a@example.com'
+check "another scheme is left alone" "identity|$DIR|browser open -- mailto:a@example.com" "$(calls)"
+
+touch "$DIR/100% a #b.html"
+bare "$SUT" '100% a #b.html'
+check "a relative path becomes an absolute, encoded file url" \
+  "identity|$DIR|browser open -- file://$DIR/100%25%20a%20%23b.html" "$(calls)"
+
+bare "$SUT" "$DIR/100% a #b.html"
+check "an absolute path too" \
+  "identity|$DIR|browser open -- file://$DIR/100%25%20a%20%23b.html" "$(calls)"
+
+bare "$SUT" https://a.example https://b.example
+check "every argument is opened" \
+  "identity|$DIR|browser open -- https://a.example
+identity|$DIR|browser open -- https://b.example" "$(calls)"
+
+bare "$SUT" 2>/dev/null; check "no argument is a usage error" 2 $?
+check "no argument opens nothing" "" "$(calls)"
+
+stub_identity absent
+bare "$SUT" "$URL"; check "no identity: exit status" 0 $?
+check "no identity: plain open" "open|$URL" "$(calls)"
+
+stub_identity refuses
+err="$(bare "$SUT" "$URL" 2>&1 >/dev/null)"; code=$?
+check "refusal, stderr captured: the caller is told" 1 "$code"
+check "refusal: identity's reason, then the link" \
+  "error: run identity browser set acme
+not opened; open it in the right browser by hand: $URL" "$err"
+check "refusal: the default browser never runs" "identity|$DIR|browser open -- $URL" "$(calls)"
+
+# In a terminal the human has already read the reason. A non-zero exit would only
+# make Python's webbrowser, which gcloud, az and aws use, try the default browser.
+if command -v script >/dev/null 2>&1; then
+  out="$(bare script -q /dev/null "$SUT" "$URL" </dev/null 2>&1)"; code=$?
+  check "refusal in a terminal: exit 0" 0 "$code"
+  case "$out" in *"by hand: $URL"*) got=shown ;; *) got="$out" ;; esac
+  check "refusal in a terminal: the link is shown" shown "$got"
+  check "refusal in a terminal: the default browser never runs" "identity|$DIR|browser open -- $URL" "$(calls)"
+else
+  echo "  SKIP  terminal cases: no script(1) to make a pty with"
+fi
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

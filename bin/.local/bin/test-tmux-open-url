@@ -128,5 +128,40 @@ expect "no links at all produces nothing" \
 with no links in it' \
   ''
 
+# ------------------------------------------------------------------ --click ---
+#
+# Stand-ins for tmux, identity and open in a fixture HOME, and the bare PATH a
+# Dock-started WezTerm has. The tmux stand-in answers only for the tty it is asked
+# about, so a lookup that forgets the filter fails here.
+WORK="$(cd -P "$(mktemp -d)" && pwd)"
+trap 'rm -rf "$WORK"' EXIT
+FAKE="$WORK/home"; mkdir -p "$FAKE/.local/bin" "$WORK/pane" "$WORK/shell"
+stub() { printf '#!/bin/sh\n%s\n' "$2" > "$FAKE/.local/bin/$1"; chmod +x "$FAKE/.local/bin/$1"; }
+stub tmux 'case "$*" in *"#{client_tty},/dev/ttys001}"*) echo "'"$WORK"'/pane" ;; esac'
+stub identity 'echo "identity $*"'
+stub open 'echo "open $*"'
+
+click() { # <description> <want> <want exit> <tty> <dir>
+  local got code
+  got="$(env -i HOME="$FAKE" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+    "$SUT" --click "$4" "$5" 'https://example.com/a?b=c&d=e' 2>&1)"; code=$?
+  if [ "$got" = "$2" ] && [ "$code" -eq "$3" ]; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1))
+    printf '  FAIL  %s\n        want: %s (exit %s)\n        got:  %s (exit %s)\n' "$1" "$2" "$3" "$got" "$code"
+  fi
+}
+LINK='https://example.com/a?b=c&d=e'
+click "a click inside tmux routes by the pane's folder" \
+  "identity browser open --from $WORK/pane $LINK" 0 /dev/ttys001 "$WORK/shell"
+click "a click in a bare shell routes by the shell's folder" \
+  "identity browser open --from $WORK/shell $LINK" 0 /dev/ttys002 "$WORK/shell"
+click "no tty and no folder routes from home" \
+  "identity browser open --from $FAKE $LINK" 0 "" ""
+stub identity 'echo "error: no browser identity" >&2; exit 1'
+click "a refusal reaches the caller, and nothing else opens the link" \
+  "error: no browser identity" 1 /dev/ttys001 "$WORK/shell"
+rm "$FAKE/.local/bin/identity"
+click "without identity the link opens unrouted" "open $LINK" 0 /dev/ttys001 "$WORK/shell"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

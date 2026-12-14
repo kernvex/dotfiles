@@ -1,5 +1,36 @@
 local wezterm = require("wezterm")
 
+-- A clicked link opens in the browser identity of the pane's folder, like prefix+u
+-- in tmux. tmux-open-url finds the folder and does the opening. Returning nothing
+-- leaves the click to WezTerm's default, which is what a machine without the script
+-- gets; returning false keeps the link out of the default browser.
+wezterm.on("open-uri", function(window, pane, uri)
+  if not uri:find("^https?://") and not uri:find("^mailto:") then
+    return
+  end
+  local opener = wezterm.home_dir .. "/.local/bin/tmux-open-url"
+  local file = io.open(opener)
+  if not file then
+    return
+  end
+  file:close()
+
+  local cwd = pane:get_current_working_dir()
+  local ok, _, reason = wezterm.run_child_process({
+    opener,
+    "--click",
+    pane:get_tty_name() or "",
+    cwd and cwd.file_path or "",
+    uri,
+  })
+  if not ok then
+    -- No url on the notification: clicking one opens the default browser.
+    window:copy_to_clipboard(uri)
+    window:toast_notification("Link not opened, copied instead", reason, nil, 8000)
+  end
+  return false
+end)
+
 return {
   font = wezterm.font_with_fallback({
     { family = "JetBrains Mono", weight = "Light" },

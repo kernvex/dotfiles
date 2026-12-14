@@ -133,4 +133,9 @@ if [ -x macos/defaults.sh ]; then
   ./macos/defaults.sh
 fi
 
+# $BROWSER for apps that no shell starts. See macos/browser-env.sh.
+if [ -x macos/browser-env.sh ]; then
+  ./macos/browser-env.sh || echo "WARN: the browser-env login item was not installed" >&2
+fi
+
 echo "Done. Dotfiles stowed into $TARGET."

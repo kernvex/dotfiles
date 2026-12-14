@@ -75,6 +75,10 @@ end
 # machine this abbreviation simply will not exist — which is the honest outcome,
 # since there would be no declared profiles for it to route to either.
 command -v identity >/dev/null; and abbr -a o 'identity browser open'
+# The same routing for the tools that open links themselves: gh, gcloud, az, aws and
+# Claude Code all run $BROWSER, so a login page lands in this folder's browser.
+command -v identity >/dev/null; and test -x ~/.local/bin/browse-here; and set -gx BROWSER ~/.local/bin/browse-here
+
 # Claude on the personal seat inside a work folder: changes whose subscription
 # pays, and nothing about who commits, pushes or authenticates. Per invocation —
 # the shell it runs in is left routed as the folder says.

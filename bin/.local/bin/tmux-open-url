@@ -4,6 +4,8 @@
 #
 #   tmux-open-url <pane-id>   scrape that pane, pick through fzf, open or copy
 #   tmux-open-url --extract   read text on stdin, print the candidate list
+#   tmux-open-url --click <tty> <dir> <url>
+#                             open a link clicked in WezTerm (its open-uri event)
 #
 # Bound to prefix+u through `display-popup`, which is what gives fzf a real tty;
 # `run-shell` does not, and a picker bound that way silently does nothing. The
@@ -98,8 +100,29 @@ copy_link() { # <url>
 
 if [ "${1:-}" = "--extract" ]; then extract; exit 0; fi
 
+# A clicked link. WezTerm knows the tty but not the folder: inside tmux the process
+# it sees is the tmux client, whose directory is wherever tmux was started. tmux
+# knows the folder, so it is asked by tty. <dir> is WezTerm's own answer, right when
+# there is no tmux. In a split the active pane answers, not the clicked one: with
+# the mouse off, tmux never hears about the click.
+#
+# A refusal exits non-zero with identity's reason on stderr, and WezTerm shows it.
+if [ "${1:-}" = "--click" ]; then
+  [ "$#" -eq 4 ] || { echo "usage: tmux-open-url --click <tty> <dir> <url>" >&2; exit 2; }
+  # An app started from the Dock gets launchd's PATH, with neither tmux nor identity.
+  PATH="$HOME/.local/bin:$PATH:/opt/homebrew/bin:/usr/local/bin"
+  dir=""
+  if [ -n "$2" ]; then
+    dir="$(tmux list-clients -f "#{==:#{client_tty},$2}" -F '#{pane_current_path}' 2>/dev/null | head -n 1)" || dir=""
+  fi
+  [ -d "$dir" ] || dir="$3"
+  [ -d "$dir" ] || dir="$HOME"
+  open_link "$4" "$dir"
+  exit
+fi
+
 pane="${1:-}"
-[ -n "$pane" ] || { echo "usage: tmux-open-url <pane-id> | --extract" >&2; exit 2; }
+[ -n "$pane" ] || { echo "usage: tmux-open-url <pane-id> | --extract | --click <tty> <dir> <url>" >&2; exit 2; }
 
 # -J joins wrapped lines, so a URL broken across the pane width survives as one
 # string. No -e: escape sequences would otherwise land in the middle of a match.

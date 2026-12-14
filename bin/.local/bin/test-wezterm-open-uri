@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Tests for the open-uri handler in wezterm.lua: what a clicked link runs, and
+# whether WezTerm's own opener still gets the click.
+#
+#   ./test-wezterm-open-uri     exit 0 = pass
+#
+# The real wezterm.lua is loaded by Neovim's Lua with a stand-in `wezterm` module,
+# so no window opens and no link is followed.
+set -uo pipefail
+HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONF="$(cd -P "$HERE/../../../wezterm/.config/wezterm" && pwd)/wezterm.lua"
+[ -f "$CONF" ] || { echo "cannot find wezterm.lua at $CONF"; exit 1; }
+command -v nvim >/dev/null 2>&1 || { echo "SKIP: no nvim to run Lua with"; exit 0; }
+
+WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/with/.local/bin" "$WORK/without"; touch "$WORK/with/.local/bin/tmux-open-url"
+
+cat > "$WORK/t.lua" <<'LUA'
+local conf, work = arg[1], arg[2]
+local handler, ran, result, copied, toast
+local wezterm = {
+  home_dir = work .. "/with",
+  font_with_fallback = function(f) return f end,
+  action = function(a) return a end,
+  on = function(name, fn) if name == "open-uri" then handler = fn end end,
+  run_child_process = function(args) ran = args; return unpack(result) end,
+}
+package.preload.wezterm = function() return wezterm end
+dofile(conf)
+
+local pass, fail = 0, 0
+local function eq(what, want, got)
+  if vim.deep_equal(want, got) then pass = pass + 1 else
+    fail = fail + 1
+    print(("  FAIL  %s\n        want: %s\n        got:  %s"):format(what, vim.inspect(want), vim.inspect(got)))
+  end
+end
+local window = {
+  copy_to_clipboard = function(_, s) copied = s end,
+  toast_notification = function(_, title, message, url) toast = { message = message, url = url } end,
+}
+local function click(uri, tty, cwd)
+  ran, copied, toast = nil, nil, nil
+  return handler(window, {
+    get_tty_name = function() return tty end,
+    get_current_working_dir = function() return cwd and { file_path = cwd } end,
+  }, uri)
+end
+local opener = work .. "/with/.local/bin/tmux-open-url"
+local url = "https://example.com/a?b=c"
+
+result = { true, "", "" }
+eq("a link is taken from WezTerm", false, click(url, "/dev/ttys001", "/p"))
+eq("the opener gets tty, folder and link", { opener, "--click", "/dev/ttys001", "/p", url }, ran)
+eq("success says nothing", { nil, nil }, { copied, toast })
+eq("mailto is taken too", false, click("mailto:a@example.com", "/dev/ttys001", "/p"))
+click(url, nil, nil)
+eq("an unknown tty and folder are passed as empty", { opener, "--click", "", "", url }, ran)
+
+result = { false, "", "error: no browser identity" }
+eq("a refusal still keeps the default browser out", false, click(url, "/dev/ttys001", "/p"))
+eq("a refusal copies the link", url, copied)
+eq("a refusal shows the reason, with no url to click", { message = "error: no browser identity" }, toast)
+
+eq("another scheme is left to WezTerm", nil, click("file:///tmp/x", "/dev/ttys001", "/p"))
+eq("and runs nothing", nil, ran)
+wezterm.home_dir = work .. "/without"
+eq("without the script the click is left to WezTerm", nil, click(url, "/dev/ttys001", "/p"))
+eq("and runs nothing", nil, ran)
+
+print(("\n%d passed, %d failed"):format(pass, fail))
+os.exit(fail == 0 and 0 or 1)
+LUA
+nvim -l "$WORK/t.lua" "$CONF" "$WORK"

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# browse-here: open a link in the browser identity of the folder it is run from.
+#
+#   browse-here <url|path>...
+#
+# $BROWSER names this, so it is what gh, Python's webbrowser (gcloud, az, aws),
+# Claude Code and wizards run when they open a link, a login page above all. They
+# start it in their own folder, and that folder picks the browser. One executable
+# with no arguments of its own, because Python skips a $BROWSER holding a command
+# line and opens the default browser instead.
+#
+# Routing needs the private `identity` repo. Without it the link still opens,
+# unrouted, like tmux-open-url.
+set -uo pipefail
+
+# launchd and brew start their children without this directory on PATH.
+PATH="$HOME/.local/bin:$PATH"
+
+[ "$#" -gt 0 ] || { echo "usage: browse-here <url|path>..." >&2; exit 2; }
+
+# `cargo doc --open` hands over a bare path, which Chrome, launched from /, could
+# not resolve.
+to_url() {
+  local p="$1"
+  if [[ "$p" =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]] || [ ! -e "$p" ]; then printf '%s' "$p"; return; fi
+  case "$p" in /*) ;; *) p="$(pwd -P)/$p" ;; esac
+  p="${p//%/%25}"; p="${p// /%20}"; p="${p//\#/%23}"; p="${p//\?/%3F}"
+  printf 'file://%s' "$p"
+}
+
+status=0
+for arg in "$@"; do
+  url="$(to_url "$arg")"
+  if ! command -v identity >/dev/null 2>&1; then
+    open "$url" || status=1
+  elif ! identity browser open -- "$url"; then
+    echo "not opened; open it in the right browser by hand: $url" >&2
+    # A captured stderr means the caller reports the failure itself. In a terminal
+    # the reason is already on screen, and failing would make Python's webbrowser
+    # fall through to the default browser.
+    [ -t 2 ] || status=1
+  fi
+done
+exit "$status"
