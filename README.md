@@ -153,6 +153,10 @@ limits: redirecting a Python tool's stderr (`gcloud auth login 2>log`) lets a re
 reach Safari, and Vite's `--open` reads `$BROWSER` as an app name, so run it under
 `env -u BROWSER`.
 
+Claude Code starts `$BROWSER` from `/`, so there `browse-here` goes by the folder of the
+program that called it. See
+[`docs/notes/claude-code-starts-browser-from-root.md`](docs/notes/claude-code-starts-browser-from-root.md).
+
 ## Claude global rules
 
 `claude/.claude/CLAUDE.md` → `~/.claude/CLAUDE.md` is read at the start of every

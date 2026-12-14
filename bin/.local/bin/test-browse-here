@@ -65,6 +65,14 @@ check "every argument is opened" \
   "identity|$DIR|browser open -- https://a.example
 identity|$DIR|browser open -- https://b.example" "$(calls)"
 
+# Claude Code keeps its own folder but starts $BROWSER from /, which is nobody's.
+bare bash -c '(cd / && exec "$0" "$1"); exit $?' "$SUT" "$URL"
+check "started from /: the calling program's folder decides" \
+  "identity|/|browser open --from $DIR -- $URL" "$(calls)"
+
+bare bash -c 'cd / && ("$0" "$1"); exit $?' "$SUT" "$URL"
+check "the calling program is in / too: nothing to add" "identity|/|browser open -- $URL" "$(calls)"
+
 bare "$SUT" 2>/dev/null; check "no argument is a usage error" 2 $?
 check "no argument opens nothing" "" "$(calls)"
 
