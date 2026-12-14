@@ -42,8 +42,8 @@ stays painted over the new layout. The gutter is only consulted when the mode's 
 so the only way to change it is to build the screen again.
 
 **`C-n` rebuilds the mode.** It saves the position, cancels, flips the option, enters copy mode
-again and puts the cursor back. That is the `q` binding's save and the `'` binding's restore with
-one `setw` between them, so the position arithmetic is theirs rather than a third copy of it. It
+again and puts the cursor back, line and column. The save is the `q` binding's and the restore
+follows the `'` binding's, with the row and column restored unconditionally. It
 is a key you press *during* copy mode rather than a second way to enter it, because you do not
 know you want a count until you are already reading back and the thing you want is off screen.
 
@@ -53,6 +53,8 @@ Reading is what this is for.
 **The scope is the window, and nothing can be done about that.** tmux reads the option off
 `wp->window->options`, so a sibling pane also in copy mode gets the gutter too. `set -p` looks
 like the answer and is a trap: it is accepted without complaint and lands at window scope anyway.
+A sibling leaving copy mode therefore resets the option under a gutter that is still painted, so
+`C-n` goes by a per-pane `@gutter` that records what the mode was built with.
 
 **A hook is what makes it an opt-in rather than a mode you forget you left on.**
 `pane-mode-changed`, gated on an empty `#{pane_mode}` so it fires on leaving rather than
@@ -74,7 +76,8 @@ cursor landed at the bottom of the screen every time. A guard sized for one of t
 
 **`:` is still bound, and still a counted `cursor-up`.** The prompt reads "(back N lines)" and
 that is exactly what it does; the LINE pill still tracks it. Without the gutter you estimate N
-instead of reading it, which is what `C-n` is for; the motion itself is unchanged, and every edge
+instead of reading it, which is what `C-n` is for; the motion still
+counts the same way and now finishes on the line's first character, and every edge
 ADR 0011 recorded still holds: past the top it scrolls, past the oldest line it clamps, a bare
 Enter is a no-op, a typo says "Repeat count invalid" and leaves you in copy mode.
 

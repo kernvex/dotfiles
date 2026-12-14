@@ -38,15 +38,14 @@ CMDFILE="$WORK/bound.tmux"
 mkdir -p "$FAKE_HOME/.local/bin"
 ln -s "$HOME/.tmux" "$FAKE_HOME/.tmux" 2>/dev/null
 
-for prog in tmux-open-md; do
-  cat > "$FAKE_HOME/.local/bin/$prog" <<STUBEOF
+prog=tmux-open-md
+cat > "$FAKE_HOME/.local/bin/$prog" <<STUBEOF
 #!/bin/sh
 # Records baked in, not passed through the environment: the popup is spawned by
 # the tmux SERVER, which never sees a variable exported beside a client command.
 printf '%s' "\$1" > "$GOT"
 STUBEOF
-  chmod +x "$FAKE_HOME/.local/bin/$prog"
-done
+chmod +x "$FAKE_HOME/.local/bin/$prog"
 
 # fzf and nvim are STUBBED so the wiring can be driven end to end without a human
 # at a picker and without an editor starting. fzf takes the first candidate;
@@ -141,16 +140,15 @@ FIRST="$(T list-panes -t s1 -F '#{pane_id}' -f '#{pane_active}')"
 T split-window -t s1 -d 'sleep 600' >/dev/null 2>&1
 SECOND="$(T list-panes -t s1 -F '#{pane_id}' | grep -v "^$FIRST$" | head -1)"
 T select-pane -t "$SECOND"
-for key in m; do
-  if press "$key"; then
-    received="$(cat "$GOT")"
-    if [ "$received" = "$SECOND" ]; then ok
-    else bad "with the window split, prefix+$key follows the active pane" \
-             "made [$SECOND] active, picker got [$received]"; fi
-  else
-    bad "with the window split, prefix+$key still runs" "the stub was never invoked"
-  fi
-done
+key=m
+if press "$key"; then
+  received="$(cat "$GOT")"
+  if [ "$received" = "$SECOND" ]; then ok
+  else bad "with the window split, prefix+$key follows the active pane" \
+           "made [$SECOND] active, picker got [$received]"; fi
+else
+  bad "with the window split, prefix+$key still runs" "the stub was never invoked"
+fi
 T select-pane -t "$FIRST"
 
 # --------------------------------------------------------------------------
@@ -287,14 +285,13 @@ chmod 755 "$WORK/tmpish/locked"
 # format for "a popup is open" — the behaviour was verified by hand and this is
 # what stops the flag being dropped again.
 # --------------------------------------------------------------------------
-for key in m; do
-  bound="$(T list-keys -T prefix | grep -E "^bind-key[[:space:]]+-T prefix[[:space:]]+$key[[:space:]]")"
-  case "$bound" in
-    *" -EE "*) ok ;;
-    *) bad "prefix+$key keeps its popup open when the command fails" \
-           "the binding uses a single -E, so a script that dies before it can speak closes the box: [$bound]" ;;
-  esac
-done
+key=m
+bound="$(T list-keys -T prefix | grep -E "^bind-key[[:space:]]+-T prefix[[:space:]]+$key[[:space:]]")"
+case "$bound" in
+  *" -EE "*) ok ;;
+  *) bad "prefix+$key keeps its popup open when the command fails" \
+         "the binding uses a single -E, so a script that dies before it can speak closes the box: [$bound]" ;;
+esac
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

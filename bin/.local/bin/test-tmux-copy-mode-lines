@@ -247,8 +247,15 @@ assert_ne "precondition: the cursor is away from the text's first character" \
 # whole of option A: the prompt draws on the pill ROW, so the indicator has to
 # sit beside COPY rather than replace it — and the capture proves both are up
 # at once. Only the outer client can be in this state at all.
+#
+# The right end of the bar, digits dropped so a clock tick is not a difference.
+bar_end() { TO capture-pane -p -t out | grep COPY | tail -1 | tr -d '0-9' | sed 's/ *$//' | tail -c 12; }
+BAR_END="$(bar_end)"
 TO send-keys -t out ':'; sleep 0.6
 PROMPT_RENDER="$(TO capture-pane -p -t out)"
+assert_ne "precondition: the bar has something at its right end" "" "$BAR_END"
+assert_eq "the rest of the bar stays visible while the prompt is open" \
+  "$BAR_END" "$(bar_end)"
 assert_contains "the LINE pill shows while the count is being typed" \
   "LINE" "$PROMPT_RENDER"
 assert_contains "and COPY is still beside it, not covered by the prompt" \
@@ -270,13 +277,20 @@ case "$(TO capture-pane -p -t out)" in
 esac
 
 # Typos must not throw you out of copy mode or move you.
-here="$(cursor_num)"
+# The COLUMN is part of "not moved": back-to-indentation after a rejected count
+# once slid the cursor to the start of the line, and the line number hid it.
+x end-of-line
+here="$(cursor_num)"; here_col="$(fmt '#{copy_cursor_x}')"
+assert_ne "precondition: the cursor is off the line's first character" "${#INDENT}" "$here_col"
 TO send-keys -t out ':'; sleep 0.4; TO send-keys -t out Enter; sleep 0.6
 assert_eq "a bare Enter at the prompt is a no-op" "$here" "$(cursor_num)"
+assert_eq "and the column does not move either" "$here_col" "$(fmt '#{copy_cursor_x}')"
 assert_eq "and leaves you in copy mode" "1" "$(fmt '#{pane_in_mode}')"
+x end-of-line
 TO send-keys -t out ':'; sleep 0.4; TO send-keys -t out 'abc'; sleep 0.3
 TO send-keys -t out Enter; sleep 0.6
 assert_eq "a non-numeric count moves nothing" "$here" "$(cursor_num)"
+assert_eq "not even the column" "$here_col" "$(fmt '#{copy_cursor_x}')"
 assert_eq "and also leaves you in copy mode" "1" "$(fmt '#{pane_in_mode}')"
 
 # Not silent, unlike the bare Enter above: tmux complains on the status line.
@@ -385,7 +399,10 @@ assert_contains "and the tail of the line survives" "TAIL" "$MODE_RENDER"
 # Driven through the OUTER client as a real keypress. The commands could be
 # issued directly, but then the binding itself — the part that can be wrong —
 # would never run.
+x_r start-of-line; x_r -N 6 cursor-right
+ruler_col() { T display -p -t "$RPANE" '#{copy_cursor_x}'; }
 before_num="$(ruler_num)"
+assert_eq "precondition: the cursor is off column 0" "6" "$(ruler_col)"
 assert_ne "precondition: the cursor is on an identifiable ruler line" "" "$before_num"
 
 TO send-keys -t out C-n; sleep 1.0
@@ -395,6 +412,7 @@ assert_eq "C-n raises the gutter" "relative" \
   "$(gutter)"
 assert_eq "and leaves you in copy mode" "1" "$(T display -p -t "$RPANE" '#{pane_in_mode}')"
 assert_eq "and on the line you were reading" "$before_num" "$(ruler_num)"
+assert_eq "at the column you were reading" "6" "$(ruler_col)"
 
 # The loss is now the POINT: you asked for it. Asserted rather than tolerated,
 # so that a tmux which stopped clipping would tell us the whole feature can come
@@ -432,6 +450,17 @@ assert_eq "leaving copy mode puts the gutter away" "off" \
 T copy-mode -t "$RPANE"; T send-keys -t "$RPANE" -X -N 3 cursor-up; sleep 0.8
 assert_contains "so the next plain entry has no gutter" \
   "$(ruler "$(ruler_num)")" "$(TO capture-pane -p -t out)"
+
+# The option is window-wide, so a sibling leaving copy mode resets it under a
+# pane whose gutter is still painted. C-n has to go by what THIS pane shows, or
+# the press meant to put the gutter away raises it again.
+SIB="$(T split-window -d -t "$RPANE" -P -F '#{pane_id}' 'exec sleep 600')"; sleep 0.5
+T copy-mode -t "$SIB"
+TO send-keys -t out C-n; sleep 1.0
+assert_eq "precondition: the gutter is up beside a sibling in copy mode" "relative" "$(gutter)"
+T send-keys -t "$SIB" -X cancel; sleep 0.8
+TO send-keys -t out C-n; sleep 1.0
+assert_eq "C-n still puts it away after a sibling left copy mode" "off" "$(gutter)"
 
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

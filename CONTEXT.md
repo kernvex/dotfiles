@@ -201,30 +201,20 @@ details, no decisions (those live in `docs/adr/`).
   printed. A mention is not a file until it survives the existence filter.
 
 - **Reading window** — how far back a picker reads a pane, in lines, independent of how much
-  scrollback the pane holds. 300 for markdown against a 200,000-line history. It is a claim
-  about attention rather than about storage: a name from four thousand lines ago is not one
-  you are reacting to.
+  scrollback the pane holds. A claim about attention rather than about storage.
 
 - **Existence filter** — resolving every candidate and dropping it unless it is a regular file
-  that is really there. What lets the recognisers be generous: almost any word can look like a
-  path, so tuning patterns to avoid false positives would miss the real ones. Regular file and
-  not merely present, since a directory is not something to open in an editor.
+  that is really there. What turns a mention into a candidate.
 
 - **Fallback set** — the candidates a picker offers when the pane has none, or when you ask
   for them by key: the near set (the repo plus the temp directory) and the wide set (the
-  declared document roots). Reached deliberately, never the default answer.
+  declared document roots). Never offered beside mentions, only instead of them.
 
 ## Copy mode terms
 
 - **Gutter** — the column of line numbers tmux can draw down the left of a pane while
-  copy mode renders. tmux's word rather than one this repo coins, and here because the
-  thing needs a name to say what it costs: tmux writes the gutter *into* the pane's
-  existing width instead of widening the pane, so a line as wide as the pane loses its
-  last four to seven characters for as long as the gutter is up. Against the soft-wrapped
-  prose of a conversation that is characters missing at every wrap point, not at the end
-  of a paragraph, which is why it is off unless asked for. Raised for the one reading that
-  asks for it and never inherited by the next: it goes away when you leave copy mode,
-  whichever key you leave by.
+  copy mode renders. Here it is *raised* for one reading and *put away* at the end of it,
+  never left on. See ADR 0013.
 
 ## Status bar terms
 

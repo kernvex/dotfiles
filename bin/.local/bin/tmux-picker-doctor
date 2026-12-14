@@ -84,23 +84,21 @@ if [ ! -r "$CONF" ]; then
   bad "cannot read $CONF"
 elif [ -z "${TMUX:-}" ] && ! tmux has-session 2>/dev/null; then
   note "no tmux server to compare against; checked the file only"
-  for key in m; do
-    if grep -qE "^bind $key run-shell" "$CONF"; then good "prefix+$key is bound in the conf"
-    else bad "prefix+$key is not bound in $CONF"; fi
-  done
+  key=m
+  if grep -qE "^bind $key run-shell" "$CONF"; then good "prefix+$key is bound in the conf"
+  else bad "prefix+$key is not bound in $CONF"; fi
 else
-  for key in m; do
-    live="$(tmux list-keys -T prefix 2>/dev/null | grep -E "^bind-key[[:space:]]+-T prefix[[:space:]]+$key[[:space:]]" || true)"
-    if [ -z "$live" ]; then
-      bad "prefix+$key is not bound in the running server"
-      note "the conf may have changed since it started — reload with: tmux source-file $CONF"
-    elif printf '%s' "$live" | grep -q -- '-EE'; then
-      good "prefix+$key is bound, and keeps its popup open on failure"
-    else
-      bad "prefix+$key is bound with a single -E"
-      note "a failure will close the popup before its message can be read"
-    fi
-  done
+  key=m
+  live="$(tmux list-keys -T prefix 2>/dev/null | grep -E "^bind-key[[:space:]]+-T prefix[[:space:]]+$key[[:space:]]" || true)"
+  if [ -z "$live" ]; then
+    bad "prefix+$key is not bound in the running server"
+    note "the conf may have changed since it started — reload with: tmux source-file $CONF"
+  elif printf '%s' "$live" | grep -q -- '-EE'; then
+    good "prefix+$key is bound, and keeps its popup open on failure"
+  else
+    bad "prefix+$key is bound with a single -E"
+    note "a failure will close the popup before its message can be read"
+  fi
 fi
 say
 

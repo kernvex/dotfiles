@@ -171,6 +171,27 @@ out="$("$SUT" --list 2>/dev/null)"; rc=$?
 if [ -z "$out" ] && [ "$rc" -eq 0 ]; then ok
 else bad "no roots at all prints nothing and exits 0" "exit $rc, output [$out]"; fi
 
+# MARKUP AROUND A NAME. Transcripts rarely print a bare name: it arrives in
+# backticks, bold, brackets, or as an @mention. Each is a name on screen.
+named() { printf '%s\n' "$1" | "$SUT" --extract "$ROOT/proj" 2>/dev/null | cut -f1; }
+printf 'i\n' > "$ROOT/proj/_index.md"
+touch -t 202001010000 "$ROOT/proj/_index.md"
+same "a name in backticks is found"           "README.md"     "$(named 'see `README.md` first')"
+same "a backticked name keeps its line"       "README.md:12"  "$(named 'at `README.md:12`.')"
+same "a backticked name may contain spaces"   "a file with spaces.md" "$(named 'open `a file with spaces.md`')"
+same "a bold name is found"                   "README.md"     "$(named 'see **README.md**.')"
+same "an @mention is found"                   "README.md"     "$(named 'read @README.md')"
+same "a bracketed name is found"              "docs/guide.md" "$(named 'see [docs/guide.md]')"
+same "a markdown link is found once"          "docs/guide.md" "$(named '[docs/guide.md](docs/guide.md)')"
+same "a leading underscore in a name is kept" "_index.md"     "$(named 'edit _index.md')"
+rm "$ROOT/proj/_index.md"
+
+# Last printed first holds within a line too, not only between lines.
+same "two names on one line list the later one first" "docs/guide.md
+README.md" "$(named 'README.md then docs/guide.md')"
+same "quoted and bare names on one line keep that order" "README.md
+a file with spaces.md" "$(named '"a file with spaces.md" then README.md')"
+
 # A filename with spaces must survive as one field, which is why the columns are
 # tab-separated rather than space-separated.
 same "a filename containing spaces stays one candidate" \

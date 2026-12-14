@@ -48,20 +48,21 @@ DEPTH=300
 # `.md`. A general path recogniser cannot be, and has to lean entirely on the
 # existence check, since `3/4` and `src/main.ts` are the same shape.
 #
-# Two passes over each line rather than one tokeniser. Quoted runs first, so a
-# name containing spaces survives as one string; then a plain split, which also
-# re-offers the words inside those quotes. That is a few redundant candidates and
-# no wrong ones — the existence check and the de-duplication below absorb them —
-# in exchange for not hand-rolling a scanner in awk.
+# Two passes over each line rather than one tokeniser. Quoted and backticked runs
+# first, so a name containing spaces survives as one string; then a plain split,
+# which also re-offers the words inside them. That is a few redundant candidates
+# and no wrong ones — the existence check and the de-duplication below absorb them —
+# in exchange for not hand-rolling a scanner in awk. Both passes record where each
+# candidate started, because the order within a line is part of the answer.
 _md_candidates() { # stdin: pane text  ->  <token>\t<line>
   awk -v q="'" '
     # A trailing line reference belongs to the message, not to the name.
-    # Sentence punctuation comes off FIRST: compiler output ends the whole thing
-    # with a colon, and a :line pattern anchored on a digit never matches while
-    # that colon is still attached.
-    function offer(tok,   s, ln) {
+    # Sentence punctuation and closing markup come off FIRST: compiler output ends
+    # the whole thing with a colon, and a :line pattern anchored on a digit never
+    # matches while that colon is still attached.
+    function offer(tok,   s, ln, bare) {
       s = tok
-      sub(/[]).,;:!?}]+$/, "", s)
+      sub(/[]).,;:!?}*_]+$/, "", s)
       ln = ""
       if (match(s, /:[0-9]+:[0-9]+$/)) {
         ln = substr(s, RSTART + 1); sub(/:.*$/, "", ln)
@@ -72,18 +73,28 @@ _md_candidates() { # stdin: pane text  ->  <token>\t<line>
       }
       # Anchored. An unanchored test also matches thing.mdx, which is a
       # different format that opens differently.
-      if (s ~ /\.md$/) print s "\t" ln
+      if (s !~ /\.md$/) return
+      print s "\t" ln
+      # **bold**, [brackets] and @mentions. Offered as well as the name as
+      # written, not instead of it: _index.md is a real file.
+      bare = s
+      if (sub(/^[[*_@]+/, "", bare)) print bare "\t" ln
     }
-    # st and len are saved BEFORE offer() runs, because offer() calls match()
-    # itself and RSTART/RLENGTH are globals in awk. Reading them afterwards
-    # advances r by the failed match inside offer — substr(r, -1) is the whole
-    # string — and the loop never terminates. Cost one hung test suite.
-    function quoted(line, ch,   r, st, len) {
-      r = line
-      while (match(r, ch "[^" ch "]*" ch)) {
-        st = RSTART; len = RLENGTH
-        offer(substr(r, st + 1, len - 2))
-        r = substr(r, st + len)
+    # Candidates are filed under the column they START at.
+    function quoted(line, ch,   off, st, len) {
+      off = 0
+      while (match(substr(line, off + 1), ch "[^" ch "]*" ch)) {
+        st = off + RSTART; len = RLENGTH
+        run[st] = substr(line, st + 1, len - 2)
+        off = st + len - 1
+      }
+    }
+    function words(line,   off, st, len) {
+      off = 0
+      while (match(substr(line, off + 1), "[^ \t\"`" q "(),<>]+")) {
+        st = off + RSTART; len = RLENGTH
+        word[st] = substr(line, st, len)
+        off = st + len - 1
       }
     }
     { a[NR] = $0 }
@@ -94,11 +105,14 @@ _md_candidates() { # stdin: pane text  ->  <token>\t<line>
       # mtime, which is the question the walk answers.
       for (i = NR; i > 0; i--) {
         line = a[i]
-        if (line !~ /\./) continue    # cheap pre-filter: no dot, no .md
-        quoted(line, "\"")
-        quoted(line, q)
-        n = split(line, t, "[ \t\"" q "(),<>]+")
-        for (j = 1; j <= n; j++) offer(t[j])
+        if (line !~ /\.md/) continue    # cheap pre-filter
+        split("", run); split("", word)
+        quoted(line, "\""); quoted(line, q); quoted(line, "`")
+        words(line)
+        for (p = length(line); p > 0; p--) {
+          if (p in word) offer(word[p])
+          if (p in run)  offer(run[p])
+        }
       }
     }
   '
@@ -344,8 +358,9 @@ picker_log picker "exit=$picked"
 picker_triage_fzf "$picked"
 
 # --expect makes fzf print the pressed key on its own first line, so the chosen
-# record is the SECOND. Every record carries three columns whether or not the
-# third is filled, so this parse is the same for both sources.
+# record is the SECOND. A record from the disk has two columns and
+# one from the pane has three; `cut -f3` is empty on the first, so this parse is
+# the same for both.
 key="$(printf '%s\n' "$selection" | sed -n '1p')"
 chosen="$(printf '%s\n' "$selection" | sed -n '2p')"
 [ -n "$chosen" ] || exit 0
