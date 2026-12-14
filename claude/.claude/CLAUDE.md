@@ -1,5 +1,7 @@
 # Global preferences
 
+@~/.claude/CLAUDE.private.md
+
 ## Teaching workspaces (the `teach` skill)
 
 A teaching workspace is any directory holding a `MISSION.md` beside `lessons/`

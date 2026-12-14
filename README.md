@@ -127,6 +127,9 @@ Rationale in [`docs/adr/0005-teach-lessons-go-fullscreen-without-forking-the-ski
 `claude/.claude/CLAUDE.md` → `~/.claude/CLAUDE.md` is read at the start of every
 Claude Code session, in every project. It currently carries four rules.
 
+Its first line imports `~/.claude/CLAUDE.private.md`, for rules that stay off this
+repo. Where that file is absent, the import does nothing.
+
 | Section | Rule |
 |---|---|
 | Teaching workspaces | Lessons and reference pages load `assets/fullscreen.js` (see above) |
