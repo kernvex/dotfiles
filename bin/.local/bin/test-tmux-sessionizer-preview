@@ -77,9 +77,10 @@ mkdir -p "$FIX/plain" "$WALK/shelf/burette" "$WALK/alembic/src" "$WORK/home" "$(
 # A repo on a branch nobody would call theirs, with a commit and an untracked file.
 git -C "$WALK/alembic" init -q -b retort
 : > "$WALK/alembic/README"
-git -C "$WALK/alembic" add README
+git -C "$WALK/alembic" add README src/pipette.c
 git -C "$WALK/alembic" -c user.name=Tester -c user.email=tester@example.invalid commit -qm one
 : > "$WALK/alembic/notes.txt"
+echo changed > "$WALK/alembic/src/pipette.c"
 
 until_ok() { local d=$(( $(date +%s) + $1 )); shift
   while [ "$(date +%s)" -lt "$d" ]; do "$@" && return 0; sleep 0.1; done; return 1; }
@@ -201,9 +202,12 @@ else bad "the preview of a repo lists what is uncommitted" "preview: [$(preview)
 if look_at 'shelf$' flask.txt && shows burette; then ok
 else bad "the preview of a plain directory lists its contents" "preview: [$(preview)]"; fi
 
-# A folder inside a repo is not the repo: it is shown for what it holds.
-if look_at 'alembic/src$' pipette.c && ! shows retort; then ok
-else bad "the preview of a folder inside a repo lists its contents" "preview: [$(preview)]"; fi
+# A folder inside a repo is shown as the repo is, branch and status, but only
+# for what is in that folder.
+if look_at 'alembic/src$' retort && shows pipette.c; then ok
+else bad "the preview of a folder inside a repo names the repo's branch and its own changes" "preview: [$(preview)]"; fi
+if ! shows notes.txt; then ok
+else bad "the preview of a folder inside a repo leaves out changes outside it" "preview: [$(preview)]"; fi
 
 # --------------------------------------------------------------------------
 # Where the preview goes: beside the list, and below it once the picker is too
