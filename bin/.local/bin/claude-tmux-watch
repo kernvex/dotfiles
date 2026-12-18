@@ -49,7 +49,31 @@ The watcher, one per tmux server:
     hook) as the baseline: stamped, not acted on. At start the tmux end wins,
     and claude-tmux-track's push of a deliberate window name owns that case.
     A transcript that does not exist yet reads as empty.
+  - pushes a group's colour into its conversations (ADR 0017): see
+    "The colour push" below.
   - exits when no conversation pane remains, or the server is gone.
+
+The colour push. A group may carry a colour (tmux-sessionizer-store groups
+colour), and every conversation in its sessions is to wear it on its prompt
+bar. The watcher is the one place that types it in, as `/color <name>`:
+  - wanted: the colour of the group the pane's session (name and directory)
+    is in, from `tmux-sessionizer-store groups coloured`, read again only when
+    the groups file changes. No group, or a group with no colour: nothing is
+    wanted and nothing is typed, not even `/color default`.
+  - owed: wanted, and the transcript's newest agent-color is not it. So a
+    conversation starting in a coloured group's session is owed it, and so is
+    every member when the group's colour or its members change.
+  - typed only when the prompt is known to be empty: the pane's foreground is
+    Claude (a version number, as the state reader's guard has it) and its
+    conversation state (@claude_state, claude-tmux-state) is *your turn*,
+    which a conversation also is the moment it starts. Read in the poll and
+    again just before typing. A conversation that is working, asking, or has
+    no state at all is left alone; it is pushed at its next *your turn*.
+  - verified from the transcript: the push is done when the newest
+    agent-color is the colour typed. Until then it is not typed again for
+    $CLAUDE_TMUX_COLOUR_TIMEOUT seconds (10). It is typed at most twice in
+    one *your turn*, then a tmux message says it was not confirmed, and it
+    waits for the next.
 """
 import fcntl
 import hashlib
@@ -102,11 +126,26 @@ STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".lo
                      "claude-tmux")
 HOOK_ERR = os.path.join(HOME, ".local", "state", "claude-tmux", "hook.err")
 NAMER = os.path.join(HOME, ".local", "bin", "claude-tmux-name")
+STORE = os.path.join(HOME, ".local", "bin", "tmux-sessionizer-store")
+YOUR_TURN = "your-turn"
+PUSH_TRIES = 2              # typed at most this often in one *your turn*
+
+
+def push_timeout():
+    try:
+        return float(os.environ.get("CLAUDE_TMUX_COLOUR_TIMEOUT") or 10)
+    except ValueError:
+        return 10.0
 
 
 def is_claude(command):
     """The detector claude-tmux-name uses: the native binary is named after its version."""
     return command == "claude" or command[:1].isdigit()
+
+
+def is_claude_strict(command):
+    """The guard state readers use (ADR 0016): a version number, not a bare `claude`."""
+    return command[:1].isdigit()
 
 
 def colour_changed(pane, old, new):
@@ -126,27 +165,30 @@ class Watcher:
         self.sock = sock
         self.panes = {}      # pane id -> Followed
         self.children = []   # running claude-tmux-name processes
+        self.pushes = {}     # pane id -> Push, for a colour owed
+        self.groups = GroupColours()
 
     def tmux(self, *args):
         return subprocess.run(["tmux", "-S", self.sock] + list(args),
                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
 
     def conversations(self):
-        """{pane id: (transcript path, baseline size)} of conversation panes.
+        """{pane id: Pane} of conversation panes.
 
-        None if the server is gone. The size is None when it was not stamped.
+        None if the server is gone. The base is None when it was not stamped.
         """
         fmt = SEP.join(["#{pane_id}", "#{pane_current_command}",
-                        "#{@claude_transcript}", "#{@claude_transcript_base}"])
+                        "#{@claude_transcript}", "#{@claude_transcript_base}",
+                        "#{session_name}", "#{session_path}", "#{@claude_state}"])
         out = self.tmux("list-panes", "-a", "-F", fmt)
         if out.returncode != 0:
             return None
         found = {}
         for row in out.stdout.splitlines():
             fields = row.split(SEP)
-            if len(fields) == 4 and fields[2] and is_claude(fields[1]):
+            if len(fields) == 7 and fields[2] and is_claude(fields[1]):
                 base = int(fields[3]) if fields[3].isdigit() else None
-                found[fields[0]] = (fields[2], base)
+                found[fields[0]] = Pane(fields[2], base, fields[1], fields[4], fields[5], fields[6])
         return found
 
     def stamp(self, pane, option, value):
@@ -162,7 +204,9 @@ class Watcher:
         for pane in list(self.panes):
             if pane not in conversations:
                 self.drop(pane)
-        for pane, (path, base) in conversations.items():
+        self.groups.refresh()
+        for pane, info in conversations.items():
+            path, base = info.transcript, info.base
             followed = self.panes.get(pane)
             if followed is None or followed.path != path:
                 followed = self.panes[pane] = Followed(path, base)
@@ -177,7 +221,41 @@ class Watcher:
                 old, followed.colour = followed.colour, colour
                 self.stamp_colour(pane, colour)
                 colour_changed(pane, old, colour)
+            self.push_colour(pane, info, followed)
         self.children = [c for c in self.children if c.poll() is None]
+
+    def push_colour(self, pane, info, followed):
+        """Type the group's colour into the pane if it is owed and the prompt is empty."""
+        push = self.pushes.get(pane)
+        if not (is_claude_strict(info.command) and info.state == YOUR_TURN):
+            if push is not None:
+                push.new_turn()     # owed still: tried afresh at the next turn
+            return
+        want = self.groups.colour_of(info.session, info.session_path)
+        if want is None or followed.colour == want:
+            self.pushes.pop(pane, None)     # nothing owed, or verified
+            return
+        if push is None or push.colour != want:
+            push = self.pushes[pane] = Push(want)
+        now = time.monotonic()
+        if push.waiting_until > now:
+            return                  # typed: waiting to see it in the transcript
+        if push.tries >= PUSH_TRIES:
+            if not push.said:
+                push.said = True
+                self.tmux("display-message", "-t", pane,
+                          "claude-tmux: /color %s not confirmed in %s" % (want, info.session))
+            return
+        # The poll's reading is up to a second old: look again just before typing.
+        now_ = self.tmux("display", "-p", "-t", pane,
+                         "#{pane_current_command}" + SEP + "#{@claude_state}")
+        command, _, state = now_.stdout.rstrip("\n").partition(SEP)
+        if now_.returncode != 0 or not is_claude_strict(command) or state != YOUR_TURN:
+            return
+        self.tmux("send-keys", "-t", pane, "-l", "/color " + want)
+        self.tmux("send-keys", "-t", pane, "Enter")
+        push.tries += 1
+        push.waiting_until = time.monotonic() + push_timeout()
 
     def drop(self, pane):
         """Stop following a pane whose Claude left (exit, suspend, crash).
@@ -188,6 +266,7 @@ class Watcher:
         replay renames already acted on. Fails quietly if the pane is gone.
         """
         followed = self.panes.pop(pane)
+        self.pushes.pop(pane, None)
         try:
             size = os.stat(followed.path).st_size
         except OSError:
@@ -203,6 +282,80 @@ class Watcher:
         self.children.append(subprocess.Popen(
             [NAMER, "--from-claude", pane, handle], env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL))
+
+
+class Pane:
+    """One conversation pane, as list-panes gave it this poll."""
+
+    def __init__(self, transcript, base, command, session, session_path, state):
+        self.transcript, self.base, self.command = transcript, base, command
+        self.session, self.session_path, self.state = session, session_path, state
+
+
+class Push:
+    """A colour owed to one conversation: how often it was typed this turn."""
+
+    def __init__(self, colour):
+        self.colour = colour
+        self.new_turn()
+
+    def new_turn(self):
+        self.tries = 0
+        self.waiting_until = 0.0
+        self.said = False
+
+
+class GroupColours:
+    """The colour wanted for each session, from the sessionizer's groups.
+
+    Asked of the store (groups coloured), and asked again only when the groups
+    file changed: it is rewritten by moving a new file into place, so its
+    inode is part of what is compared. No store, or a store that fails, is no
+    colours: nothing is pushed.
+    """
+
+    def __init__(self):
+        self.path = None
+        self.seen = ()
+        self.members = {}   # (session name, directory without a trailing /) -> colour
+
+    def refresh(self):
+        if not os.access(STORE, os.X_OK):
+            self.members = {}
+            return
+        if self.path is None:
+            out = self._store("groups", "path")
+            if out is None:
+                return
+            self.path = out.strip()
+        try:
+            st = os.stat(self.path)
+            seen = (st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            seen = None
+        if seen == self.seen:
+            return
+        out = self._store("groups", "coloured")
+        if out is None:
+            return                  # try again at the next poll
+        self.seen = seen
+        self.members = {}
+        for row in out.splitlines():
+            fields = row.split("\t")
+            if len(fields) == 3:
+                self.members.setdefault((fields[1], fields[2].rstrip("/")), fields[0])
+
+    def colour_of(self, session, path):
+        return self.members.get((session, path.rstrip("/")))
+
+    @staticmethod
+    def _store(*args):
+        try:
+            out = subprocess.run([STORE] + list(args), stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return out.stdout if out.returncode == 0 else None
 
 
 class Followed:
