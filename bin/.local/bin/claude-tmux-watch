@@ -598,12 +598,12 @@ class GroupColours:
     def __init__(self):
         self.path = None
         self.seen = ()
-        self.members = {}   # (session name, directory without a trailing /) -> colour
+        self.colours = {}   # (session name, directory without a trailing /) -> colour
         self.groups = {}    # (session name, directory without a trailing /) -> group
 
     def refresh(self):
         if not os.access(STORE, os.X_OK):
-            self.members, self.groups = {}, {}
+            self.colours, self.groups = {}, {}
             return
         if self.path is None:
             out = self._store("groups", "path")
@@ -622,18 +622,18 @@ class GroupColours:
         if out is None or listed is None:
             return                  # try again at the next poll
         self.seen = seen
-        self.members, self.groups = {}, {}
+        self.colours, self.groups = {}, {}
         for row in out.splitlines():
             fields = row.split("\t")
             if len(fields) == 3:
-                self.members.setdefault((fields[1], fields[2].rstrip("/")), fields[0])
+                self.colours.setdefault((fields[1], fields[2].rstrip("/")), fields[0])
         for row in listed.splitlines():
             fields = row.split("\t")
             if len(fields) == 3:
                 self.groups.setdefault((fields[1], fields[2].rstrip("/")), fields[0])
 
     def colour_of(self, session, path):
-        return self.members.get((session, path.rstrip("/")))
+        return self.colours.get((session, path.rstrip("/")))
 
     def group_of(self, session, path):
         return self.groups.get((session, path.rstrip("/")))

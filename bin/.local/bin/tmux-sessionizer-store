@@ -434,7 +434,15 @@ groups_rename() { # <old> <new>
 # for a permission prompt and a question), purple (mauve on the window pills) a
 # window with no conversation, and orange a conversation with no colour. A group
 # in one of them would read as that, so they are refused.
-GROUP_COLOURS="blue green pink cyan"
+#
+# GROUP_SGR is the one list of group colours here, each with the terminal colour
+# (SGR) it is drawn in: in the colour box (tinted) and, the same codes, in the
+# picker's group headers (the fork's group_tint). tmux.conf's @claude_pill_hue
+# maps the same names to theme colours for the window pills. A colour changed
+# here is changed in those two as well.
+GROUP_SGR="blue:34 green:32 pink:35 cyan:36"
+GROUP_COLOURS=""
+for pair in $GROUP_SGR; do GROUP_COLOURS+="${GROUP_COLOURS:+ }${pair%%:*}"; done
 REFUSED_COLOURS="red yellow purple orange"
 
 is_group_colour() { [[ " $GROUP_COLOURS " == *" $1 "* ]]; }
@@ -600,14 +608,16 @@ rename_box() { # <group>
 }
 
 # A colour's name drawn in that colour, in the terminal's own eight (as the
-# picker's palette): pink is the theme's magenta slot.
+# picker's palette, GROUP_SGR): pink is the theme's magenta slot.
 tinted() { # <colour> <text>
-  local code
-  case "$1" in
-  blue) code=34 ;; green) code=32 ;; pink) code=35 ;; cyan) code=36 ;;
-  *) printf '%s' "$2"; return ;;
-  esac
-  printf '\033[%sm%s\033[39m' "$code" "$2"
+  local pair
+  for pair in $GROUP_SGR; do
+    if [[ "${pair%%:*}" == "$1" ]]; then
+      printf '\033[%sm%s\033[39m' "${pair#*:}" "$2"
+      return
+    fi
+  done
+  printf '%s' "$2"
 }
 
 # The colour box: the colours a group may wear, then none. Enter gives the one
