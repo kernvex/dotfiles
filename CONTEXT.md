@@ -134,7 +134,9 @@ details, no decisions (those live in `docs/adr/`).
   *working* (a prompt or a tool is in flight), *needs permission* (a permission prompt
   is open), *question* (Claude has asked you something), or *your turn* (it finished
   and is waiting for the next prompt). A pane with no live conversation has no state.
-  While working, it also carries how many of its subagents are running.
+  It also carries how many of its subagents are running, shown beside *working* and *your
+  turn*: subagents run in the background, so a conversation is often at *your turn* while
+  they work.
 
 - **Most urgent state** — the one state a window or a session is shown with: the most
   urgent among its panes', ranked *needs permission*, *question*, *your turn*,

@@ -9,7 +9,10 @@
 #
 # The transcript path is stamped too (@claude_transcript), and the server's
 # transcript watcher is started if it is not running (claude-tmux-watch): that
-# is how a /rename or /color typed inside Claude reaches tmux (ADR 0017).
+# is how a /rename or /color typed inside Claude reaches tmux (ADR 0017). That
+# read path rests on a transcript format Claude calls internal, so the first
+# start of each new Claude Code version also starts the drift probe
+# (claude-tmux-probe --on-start), detached.
 #
 # Contract (spec): print NOTHING to stdout on success — SessionStart stdout is
 # injected into the session's context. ALWAYS exit 0 — a broken hook must
@@ -87,8 +90,18 @@ release_lock() {
 }
 
 main() {
+  # The drift probe's own Claude (claude-tmux-probe) is never tracked: it
+  # lives on a throwaway server and its conversation is deleted.
+  [ -z "${CLAUDE_TMUX_PROBE:-}" ] || return 0
   [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] || return 0
   command -v tmux >/dev/null 2>&1 || return 0
+
+  # The first start of a new Claude Code version probes its transcript format
+  # (ADR 0017). The probe compares the version against the last verified one
+  # and returns at once; the probe itself runs detached.
+  if [ -x "$HOME/.local/bin/claude-tmux-probe" ]; then
+    "$HOME/.local/bin/claude-tmux-probe" --on-start </dev/null >/dev/null 2>&1 &
+  fi
 
   local json sid cwd transcript
   json="$(cat 2>/dev/null)" || return 0

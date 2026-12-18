@@ -1,0 +1,531 @@
+#!/usr/bin/env bash
+# Tests for conversation state (ADR 0016): Claude Code's hooks stamp each pane
+# with what its conversation is doing, and the sessionizer shows it.
+#
+#   ./test-claude-tmux-state                                  the sessionizer beside this file
+#   TMUX_SESSIONIZER=<path> ./test-claude-tmux-state          any other copy
+#
+# exit 0 = pass
+#
+# DRIVEN THROUGH THE PRODUCTION ENTRY POINTS. The hook (claude-tmux-state) is
+# fed the JSON Claude Code 2.1.352 was measured writing to a hook's stdin
+# (test-fixtures/claude-code-2.1.352/hooks), event by event, in the order it
+# arrived. What it did is read back the way a person reads it: from the
+# sessionizer's preview (`tmux-sessionizer --preview`, the command fzf runs) and
+# from the picker's list drawn by the real fzf. Option names are never read.
+#
+# CLAUDE IS MOCKED AT THE PROCESS BOUNDARY: a compiled binary named 2.1.999, so
+# that tmux reports a version number as the pane's command, as it does for the
+# real native binary. A script would report its interpreter.
+# On this Mac cc needs SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk.
+#
+# SCRATCH SERVERS, NEVER THE LIVE ONE; a scratch HOME and XDG_STATE_HOME, so no
+# lock, log or watcher claim lands in the real ~/.local/state.
+#
+# TOLD WHERE THE SESSIONIZER LIVES because it is a submodule, empty in a fresh
+# worktree. A path that leads nowhere FAILS rather than skips.
+#
+# EXIT STATUS IS ASSERTED, not just output (test-tmux-open-url's header).
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+HERE="$(dirname "$SELF")"
+REPO="$(cd -P "$HERE/../../.." && pwd)"
+FIXTURES="$REPO/test-fixtures/claude-code-2.1.352/hooks"
+SESSIONIZER="${TMUX_SESSIONIZER:-$HERE/tmux-sessionizer}"
+if [ ! -x "$SESSIONIZER" ]; then
+  echo "FAIL: no sessionizer at $SESSIONIZER — set TMUX_SESSIONIZER to the one under test" >&2
+  exit 1
+fi
+SESSIONIZER="$(cd -P "$(dirname "$SESSIONIZER")" && pwd)/$(basename "$SESSIONIZER")"
+[ -d "$FIXTURES/sequences" ] || { echo "FAIL: no fixtures at $FIXTURES" >&2; exit 1; }
+for tool in fzf perl python3 cc; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "SKIP: no $tool"; exit 0; }
+done
+
+unset TMUX TMUX_PANE FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND
+unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME
+export SHELL=/bin/sh
+
+SOCK="claude-state-$$-$RANDOM"
+T()     { tmux -L "$SOCK" -f /dev/null "$@"; }
+OUTER() { tmux -L "$SOCK-outer" -f /dev/null "$@"; }
+# Under /tmp rather than $TMPDIR: walked directories are drawn in the list, and
+# a long temporary path would be cut short there.
+WORK="$(mktemp -d /tmp/claude-state.XXXXXX)"
+SOCKPATH=""
+
+until_ok() { local d=$(( $(date +%s) + $1 )); shift
+  while [ "$(date +%s)" -lt "$d" ]; do "$@" && return 0; sleep 0.1; done; return 1; }
+
+# The hook starts this server's transcript watcher, which writes its claim under
+# the scratch state directory: it is waited out before that is removed.
+watchers()   { pgrep -f "claude-tmux-watch --run $SOCKPATH\$" | grep -c . ; }
+no_watcher() { [ "$(watchers)" = 0 ]; }
+cleanup() {
+  OUTER kill-server 2>/dev/null; T kill-server 2>/dev/null
+  [ -z "$SOCKPATH" ] || until_ok 5 no_watcher
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+# Physical, because mktemp answers through a symlink (/tmp is /private/tmp here).
+WORK="$(cd -P "$WORK" && pwd)"
+
+PASS=0
+FAIL=0
+ok()  { PASS=$((PASS + 1)); }
+bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n        %s\n' "$1" "$2"; }
+
+# ==========================================================================
+# The world: a scratch server, a scratch HOME, a mock Claude.
+# ==========================================================================
+FIX="$WORK/fix"
+HOME_DIR="$WORK/home"
+CONF="$WORK/config/tmux-sessionizer/tmux-sessionizer.conf"
+mkdir -p "$FIX/plain" "$FIX/walk/stool" "$HOME_DIR/.local/bin" "$WORK/bin" "$(dirname "$CONF")"
+printf 'TS_SEARCH_PATHS=(%q)\n' "$FIX/walk" > "$CONF"
+# The hooks call their siblings by absolute $HOME/.local/bin path, as stowed.
+ln -s "$HERE/claude-tmux-watch" "$HOME_DIR/.local/bin/claude-tmux-watch"
+
+# The mock reads its terminal and leaves on `quit`, as Claude leaves on /exit.
+printf '#include <stdio.h>\n#include <string.h>\nint main(void) { char l[256];\n  while (fgets(l, sizeof l, stdin)) if (strncmp(l, "quit", 4) == 0) return 0;\n  return 0; }\n' \
+  > "$WORK/bin/claude.c"
+if ! cc -o "$WORK/bin/2.1.999" "$WORK/bin/claude.c" 2>"$WORK/bin/cc.err"; then
+  echo "FAIL: cannot build the mock Claude: $(cat "$WORK/bin/cc.err")" >&2; exit 1
+fi
+MOCK="$WORK/bin/2.1.999"
+
+T new-session -d -s host -c "$FIX/plain" -x 240 -y 45 "sleep 900" \
+  || { echo "could not start scratch server"; exit 1; }
+T set -g default-terminal tmux-256color
+T set -g status off
+SOCKPATH="$(T display -p '#{socket_path}')"
+
+# A pane running Claude under a shell, the way Claude is run: as a job of its
+# own (set -m), so that it, not the shell, is the pane's foreground; when it
+# leaves, the pane runs something else. Prints the pane id.
+#   claude_session <session> <window>      a new session
+#   claude_window  <session> <window>      a new window in it
+#   claude_split   <session>:<window>      a new pane beside the window's others
+in_shell() { printf "bash --norc --noprofile -c 'set -m; %s; exec sleep 900'" "$MOCK"; }
+claude_session() { T new-session -d -P -F '#{pane_id}' -s "$1" -n "$2" -c "$FIX/plain" "$(in_shell)"; }
+claude_window()  { T new-window -d -P -F '#{pane_id}' -t "$1:" -n "$2" -c "$FIX/plain" "$(in_shell)"; }
+claude_split()   { T split-window -d -P -F '#{pane_id}' -t "$1" -c "$FIX/plain" "$(in_shell)"; }
+running_claude() { [ "$(T display -p -t "$1" '#{pane_current_command}')" = 2.1.999 ]; }
+
+# The hook, run as Claude runs it: hook input on stdin, inside the pane.
+hook() { # <pane>  stdin: one hook input
+  HOME="$HOME_DIR" XDG_STATE_HOME="$HOME_DIR/.local/state" \
+    TMUX="$SOCKPATH,0,0" TMUX_PANE="$1" "$HERE/claude-tmux-state"
+}
+event() { hook "$1" < "$FIXTURES/events/$2.json"; }
+
+# Replaying a measured sequence. `begin` picks the sequence; `through` feeds its
+# events, from where the last call stopped up to and including the next line
+# that matches every pattern given (extended regexes on the raw JSON line, in
+# any order, since Claude does not order its keys by meaning). The driver's
+# {"_mark": ...} lines are not events and are skipped.
+begin() { SEQ="$FIXTURES/sequences/$1.jsonl"; AT=0; }
+through() { # <pane> <pattern>...
+  local pane="$1" n line; shift
+  n="$(awk -v from="$AT" 'BEGIN { for (i = 1; i < ARGC; i++) pat[i] = ARGV[i]; n = ARGC - 1; ARGC = 1 }
+    NR > from { for (i = 1; i <= n; i++) if ($0 !~ pat[i]) next; print NR; exit }' "$@" < "$SEQ")"
+  [ -n "$n" ] || { bad "replay of $(basename "$SEQ") reaches [$*]" "no such line after line $AT"; return 1; }
+  while IFS= read -r line; do
+    case "$line" in '{"_mark"'*) continue ;; esac
+    printf '%s\n' "$line" | hook "$pane"
+  done < <(sed -n "$((AT + 1)),${n}p" "$SEQ")
+  AT="$n"
+}
+
+# --------------------------------------------------------------------------
+# Reading the state back, as the preview shows it.
+# --------------------------------------------------------------------------
+preview() { # <session>
+  HOME="$HOME_DIR" TMUX="$SOCKPATH,0,0" "$SESSIONIZER" --preview "[TMUX] $1" "" \
+    | perl -pe 's/\e\[[0-9;:]*m//g'
+}
+# What a window's line carries before its index: its glyph, or nothing.
+window_mark() { # <session> <window name>
+  preview "$1" | perl -CSD -ne 'BEGIN { $w = shift } print "$1\n" and exit if /^(\S*)\s+\d+  \Q$w\E$/' "$2"
+}
+# What a pane's line carries, under a split window: the glyph, or nothing.
+pane_mark() { # <session> <window name> <pane index>
+  preview "$1" | perl -CSD -ne 'BEGIN { ($w, $p) = @ARGV; @ARGV = () }
+    $in = /\d+  \Q$w\E$/ ? 1 : /^\S*\s+\d+  / ? 0 : $in;
+    print "$1\n" and exit if $in && /^(\S*)\s+[\x{251C}\x{2514}] \Q$p\E  /' "$2" "$3"
+}
+shows() { # <description> <want> <got>
+  if [ "$2" = "$3" ]; then ok; else bad "$1" "want [$2], got [$3]"; fi; }
+
+# ==========================================================================
+# One conversation, moved through every state by the events Claude sends.
+# ==========================================================================
+P="$(claude_session teapot brew)"
+until_ok 5 running_claude "$P" || bad "setup: the mock Claude runs" "command: $(T display -p -t "$P" '#{pane_current_command}')"
+
+shows "a pane that no hook has stamped shows no state" "" "$(window_mark teapot brew)"
+
+begin 01-start-and-turn
+through "$P" '"SessionStart"'
+shows "a started conversation waits for its first prompt: your turn" "●" "$(window_mark teapot brew)"
+through "$P" '"UserPromptSubmit"'
+shows "a submitted prompt is working" "◐" "$(window_mark teapot brew)"
+through "$P" '"hook_event_name":"Stop"'
+shows "a finished turn is your turn" "●" "$(window_mark teapot brew)"
+
+# A permission prompt, approved. Approving fires nothing: the prompt stays shown
+# until the approved tool finishes and reports.
+begin 02-permission-approved
+through "$P" '"PreToolUse"'
+shows "a tool starting is working" "◐" "$(window_mark teapot brew)"
+through "$P" '"PermissionRequest"'
+shows "a permission prompt is needs permission" "!" "$(window_mark teapot brew)"
+through "$P" '"_mark": "approve-enter"'
+shows "approving fires nothing, so the prompt stays shown while the tool runs" "!" "$(window_mark teapot brew)"
+through "$P" '"PostToolUse"'
+shows "the approved tool finishing is working" "◐" "$(window_mark teapot brew)"
+through "$P" '"hook_event_name":"Stop"'
+shows "the turn finishing is your turn" "●" "$(window_mark teapot brew)"
+
+# Refused, by "No" and by Esc: one Interrupt and nothing else.
+for seq in 03-permission-denied-no 04-permission-denied-esc; do
+  begin "$seq"
+  through "$P" '"PermissionRequest"'
+  shows "$seq: the prompt is needs permission" "!" "$(window_mark teapot brew)"
+  through "$P" '"Interrupt"'
+  shows "$seq: a refused prompt is your turn" "●" "$(window_mark teapot brew)"
+done
+
+# Refused with feedback: the turn carries on, and no Interrupt comes.
+begin 05-permission-denied-with-feedback
+through "$P" '"PermissionRequest"'
+through "$P" '"PostToolBatch"'
+shows "a prompt refused with feedback is working again" "◐" "$(window_mark teapot brew)"
+through "$P" '"hook_event_name":"Stop"'
+shows "and its turn finishing is your turn" "●" "$(window_mark teapot brew)"
+
+# A question: AskUserQuestion's PreToolUse, then a PermissionRequest for it.
+begin 06-question-answered
+through "$P" '"PreToolUse"'
+shows "a question being asked is question" "?" "$(window_mark teapot brew)"
+through "$P" '"PermissionRequest"'
+shows "the permission request that follows it leaves it a question" "?" "$(window_mark teapot brew)"
+through "$P" '"PostToolUse"'
+shows "an answered question is working" "◐" "$(window_mark teapot brew)"
+through "$P" '"hook_event_name":"Stop"'
+shows "and the turn after it ends at your turn" "●" "$(window_mark teapot brew)"
+
+begin 07-question-dismissed
+through "$P" '"PermissionRequest"'
+shows "07: the question is shown" "?" "$(window_mark teapot brew)"
+through "$P" '"Interrupt"'
+shows "a dismissed question is your turn" "●" "$(window_mark teapot brew)"
+
+begin 11-interrupt-esc-mid-turn
+through "$P" '"UserPromptSubmit"'
+through "$P" '"Interrupt"'
+shows "a turn interrupted with Esc is your turn" "●" "$(window_mark teapot brew)"
+
+begin 12-exit-slash-exit
+through "$P" '"SessionEnd"'
+shows "an ended conversation shows no state" "" "$(window_mark teapot brew)"
+event "$P" session-start-resume
+shows "a resumed conversation is your turn" "●" "$(window_mark teapot brew)"
+
+# --------------------------------------------------------------------------
+# The foreground guard: a stamp counts only while Claude runs in the pane.
+# --------------------------------------------------------------------------
+event "$P" user-prompt-submit
+shows "setup: working" "◐" "$(window_mark teapot brew)"
+# Claude leaves with no hook at all, as after kill -9.
+T send-keys -t "$P" quit Enter
+until_ok 5 eval '! running_claude "$P"' || bad "setup: the mock Claude leaves" "it still runs"
+shows "a pane whose Claude has gone shows no state, whatever was stamped" "" "$(window_mark teapot brew)"
+# The stamp is still there: Claude back in the pane, with no event, shows it.
+T respawn-pane -k -t "$P" "$(in_shell)"
+until_ok 5 running_claude "$P" || bad "setup: the mock Claude runs again" "it does not"
+shows "the stamp was hidden, not removed" "◐" "$(window_mark teapot brew)"
+event "$P" stop
+
+# ==========================================================================
+# Subagents: counted by id beside working and your turn. They run in the
+# background, so the parent's turn ends while they work, and their own events
+# arrive after it.
+# ==========================================================================
+begin 08-subagent-backgrounded
+through "$P" '"SubagentStart"'
+shows "a subagent starting is counted beside working" "◐1" "$(window_mark teapot brew)"
+through "$P" '"hook_event_name":"Stop"'
+shows "the parent's turn ending with a subagent still running is your turn, counted" "●1" "$(window_mark teapot brew)"
+through "$P" '"SubagentStop"' '"agent_type":""'
+shows "a SubagentStop for an agent that never started counts nothing down" "●1" "$(window_mark teapot brew)"
+through "$P" '"PreToolUse"' '"agent_id"'
+shows "a subagent's own tool call does not make the conversation working" "●1" "$(window_mark teapot brew)"
+through "$P" '"SubagentStop"' '"agent_type":"general-purpose"'
+shows "the subagent stopping counts it down" "●" "$(window_mark teapot brew)"
+through "$P" '"UserPromptSubmit"'
+shows "Claude taking up the subagent's report is working" "◐" "$(window_mark teapot brew)"
+through "$P" '"hook_event_name":"Stop"'
+through "$P" '"SubagentStop"'
+shows "and ends at your turn, with nothing counted" "●" "$(window_mark teapot brew)"
+
+# Two at once: the same events for a second id. The count is a set, so a stop
+# repeated, or for an agent never started, changes nothing.
+second() { sed 's/a000000000000000[0-9a-f]/a00000000000000ff/g' "$FIXTURES/events/$1.json" | hook "$P"; }
+event "$P" user-prompt-submit
+event "$P" subagent-start
+second subagent-start
+shows "two subagents running are counted as two" "◐2" "$(window_mark teapot brew)"
+event "$P" stop
+shows "and still two at your turn" "●2" "$(window_mark teapot brew)"
+event "$P" subagent-stop-unpaired-side-agent
+shows "an unpaired SubagentStop leaves two" "●2" "$(window_mark teapot brew)"
+second subagent-stop
+shows "one stopping leaves one" "●1" "$(window_mark teapot brew)"
+second subagent-stop
+shows "the same one stopping again leaves one" "●1" "$(window_mark teapot brew)"
+event "$P" subagent-stop
+shows "the last stopping leaves none" "●" "$(window_mark teapot brew)"
+
+# A subagent's permission prompt, shown in the parent's pane while the parent
+# waits at your turn: the most urgent thing on the pane.
+begin 17-subagent-permission-approved
+through "$P" '"hook_event_name":"Stop"'
+shows "17: your turn with the subagent running" "●1" "$(window_mark teapot brew)"
+through "$P" '"PermissionRequest"'
+shows "a subagent's permission prompt is needs permission" "!" "$(window_mark teapot brew)"
+through "$P" '"SubagentStop"' '"agent_type":""'
+shows "a side agent stopping does not close the subagent's prompt" "!" "$(window_mark teapot brew)"
+through "$P" '"PostToolUse"' '"agent_id"'
+shows "the approved tool finishing is your turn again, still counted" "●1" "$(window_mark teapot brew)"
+through "$P" '"SubagentStop"' '"agent_type":"general-purpose"'
+shows "17: the subagent stopping counts it down" "●" "$(window_mark teapot brew)"
+
+begin 18-subagent-permission-denied-no
+through "$P" '"PermissionRequest"'
+shows "18: the subagent's prompt is needs permission" "!" "$(window_mark teapot brew)"
+through "$P" '"PostToolBatch"' '"agent_id"'
+shows "a subagent's prompt refused is your turn again, still counted" "●1" "$(window_mark teapot brew)"
+through "$P" '"SubagentStop"' '"agent_type":"general-purpose"'
+through "$P" '"SessionEnd"'
+shows "18: the conversation ending shows no state" "" "$(window_mark teapot brew)"
+
+# A conversation killed with subagents running sends no SessionEnd; the next
+# one started in that pane starts with none.
+event "$P" session-start-startup
+event "$P" subagent-start
+event "$P" stop
+shows "setup: one subagent running" "●1" "$(window_mark teapot brew)"
+# SessionStart is also sent after a compaction (source "compact", not among the
+# captures), which may come in the middle of a turn: the conversation goes on.
+event "$P" user-prompt-submit
+sed 's/"source":"resume"/"source":"compact"/' "$FIXTURES/events/session-start-resume.json" | hook "$P"
+shows "a SessionStart after compaction keeps the state and the subagents" "◐1" "$(window_mark teapot brew)"
+event "$P" stop
+event "$P" session-start-resume
+shows "a conversation started again counts none of the last one's subagents" "●" "$(window_mark teapot brew)"
+
+# ==========================================================================
+# Roll-up: a window shows its most urgent pane, a session its most urgent
+# window; needs permission, question, your turn, working.
+# ==========================================================================
+A="$(claude_session kettle pour)"
+B="$(claude_split kettle:pour)"
+# A pane stamped by a Claude that has since gone: never counted.
+C="$(T split-window -d -P -F '#{pane_id}' -t kettle:pour -c "$FIX/plain" "sleep 900")"
+S="$(claude_window kettle steep)"
+Q="$(claude_session ladle sip)"
+for p in "$A" "$B" "$S" "$Q"; do
+  until_ok 5 running_claude "$p" || bad "setup: the mock Claude runs in $p" "it does not"
+done
+idx() { T display -p -t "$1" '#{pane_index}'; }
+event "$A" stop
+event "$B" permission-request-bash
+event "$C" permission-request-bash
+event "$S" user-prompt-submit
+event "$Q" user-prompt-submit
+
+shows "a split window shows its most urgent pane" "!" "$(window_mark kettle pour)"
+shows "each of its panes shows its own state (your turn)" "●" "$(pane_mark kettle pour "$(idx "$A")")"
+shows "each of its panes shows its own state (needs permission)" "!" "$(pane_mark kettle pour "$(idx "$B")")"
+shows "a pane not running Claude shows nothing, whatever was stamped" "" "$(pane_mark kettle pour "$(idx "$C")")"
+shows "an unsplit window shows its pane's state" "◐" "$(window_mark kettle steep)"
+
+event "$B" pre-tool-use-ask-user-question
+shows "question outranks your turn" "?" "$(window_mark kettle pour)"
+event "$B" user-prompt-submit
+shows "your turn outranks working" "●" "$(window_mark kettle pour)"
+event "$A" user-prompt-submit
+event "$A" subagent-start
+sed 's/a000000000000000[0-9a-f]/a00000000000000ee/g' "$FIXTURES/events/subagent-start.json" | hook "$B"
+sed 's/a000000000000000[0-9a-f]/a00000000000000ef/g' "$FIXTURES/events/subagent-start.json" | hook "$B"
+shows "panes tied on a state show the subagents of all of them" "◐3" "$(window_mark kettle pour)"
+shows "and each pane its own" "◐2" "$(pane_mark kettle pour "$(idx "$B")")"
+event "$A" permission-request-bash
+shows "a state beside no count shows none, whoever has subagents" "!" "$(window_mark kettle pour)"
+
+# The picker's list: each session's row carries its most urgent pane's mark.
+# Read off the real fzf, as drawn, cut where the preview's box begins.
+OUTER new-session -d -x 240 -y 45 "tmux -L $SOCK attach -t host"
+start_picker() { # -> RUN, RC
+  RC="$WORK/rc"; rm -f "$RC"
+  T switch-client -t host 2>/dev/null
+  RUN="$(T new-window -P -F '#{pane_id}' -t host: -c "$FIX/plain" \
+    "export HOME='$HOME_DIR' XDG_CONFIG_HOME='$WORK/config' XDG_CACHE_HOME='$WORK/cache'; \
+     '$SESSIONIZER' 2> '$WORK/err'; echo \$? > '$RC'")"
+  until_ok 15 listed
+}
+list()   { T capture-pane -p -t "$RUN" 2>/dev/null | perl -CSD -pe 's/[\x{256D}\x{2502}\x{2570}].*//'; }
+listed() { list | grep -F 'walk/stool' >/dev/null; }
+row_mark() { # <session>  -> what its row shows before [TMUX], or nothing
+  list | perl -CSD -ne 'BEGIN { $s = shift } print "$1\n" and exit if /(?:^|\s)([^\s>\x{258C}]*)\s*\[TMUX\] \Q$s\E\s*$/' "$1"
+}
+quit() {
+  T send-keys -t "$RUN" Escape
+  if until_ok 10 test -s "$RC" && [ "$(cat "$RC")" = 0 ]; then ok
+  else bad "Escape leaves the picker cleanly" "exit status: [$(cat "$RC" 2>/dev/null || echo none)]"; fi
+}
+
+if start_picker; then ok; else bad "the picker draws" "pane: [$(list)]"; fi
+shows "a session's row shows its most urgent pane, in a split window" "!" "$(row_mark kettle)"
+shows "a session's row shows its working pane, with nothing more urgent" "◐" "$(row_mark ladle)"
+quit
+
+event "$A" stop
+event "$B" stop
+event "$S" stop
+event "$Q" subagent-start
+if start_picker; then ok; else bad "the picker draws again" "pane: [$(list)]"; fi
+shows "a session's row counts its subagents beside working" "◐1" "$(row_mark ladle)"
+shows "a session's row is your turn once every pane is, counting all their subagents" "●3" "$(row_mark kettle)"
+quit
+
+# --------------------------------------------------------------------------
+# On a row a colour rule paints, the mark is drawn in the foreground only: the
+# row's background runs on under it, and the row's text after it keeps the
+# row's own colours. Read cell by cell (the colours suite's reading, cut down):
+#   paint <candidate>   "<bg>/<fg>" of the candidate's text when it is one pair
+#                       to the end of the row; else plain, mixed, ragged, absent
+#   glyph <candidate>   "<bg>/<fg>" of the nearest drawn cell before it: the
+#                       last character of its mark
+# --------------------------------------------------------------------------
+drawn() { # <reading> <candidate text>
+  T capture-pane -e -N -p -t "$RUN" | perl -CSD -pe 's/[\x{256D}\x{2502}\x{2570}].*//' \
+    | perl -CSD -ne '
+    BEGIN { ($reading, $want) = @ARGV; @ARGV = (); utf8::decode($want); $bg = $fg = "-"; $rev = 0 }
+    sub sgr { my @a = split /;/, ($_[0] eq "" ? "0" : $_[0]);
+      for (my $i = 0; $i < @a; $i++) { my $n = $a[$i];
+        if ($n == 0) { $bg = $fg = "-"; $rev = 0 }
+        elsif ($n == 7) { $rev = 1 } elsif ($n == 27) { $rev = 0 }
+        elsif ($n == 38 || $n == 48) {
+          my $c = $a[$i + 1] == 5 ? "x$a[$i + 2]" : join(",", @a[$i + 2 .. $i + 4]);
+          if ($n == 48) { $bg = $c } else { $fg = $c }
+          $i += $a[$i + 1] == 5 ? 2 : 4 }
+        elsif ($n == 49) { $bg = "-" } elsif ($n == 39) { $fg = "-" }
+        elsif (($n >= 40 && $n <= 47) || ($n >= 100 && $n <= 107)) { $bg = $n }
+        elsif (($n >= 30 && $n <= 37) || ($n >= 90 && $n <= 97)) { $fg = $n } } }
+    chomp; my $line = $_; my $text = ""; my @look;
+    while (length $line) {
+      if ($line =~ s/^\e\[([0-9;:]*)m//) { sgr($1); next }
+      if ($line =~ s/^\e[()].// or $line =~ s/^[\016\017]//) { next }
+      $text .= substr($line, 0, 1, "");
+      push @look, $rev ? "$fg/$bg" : "$bg/$fg" }
+    my $at = index($text, $want);
+    next if $at < 0 || substr($text, $at + length $want) !~ /^ *$/;
+    if ($reading eq "glyph") {
+      my $i = $at - 1; $i-- while $i >= 0 && substr($text, $i, 1) eq " ";
+      print $i >= 0 ? "$look[$i]\n" : "none\n"; $found = 1; exit }
+    my $v = $look[$at];
+    for my $i ($at .. $at + length($want) - 1) { $v = "mixed" if $look[$i] ne $look[$at] }
+    my ($far) = $#look > $at + length($want) + 2 ? split m{/}, $look[$#look - 2] : ("-");
+    my ($mine) = split m{/}, $look[$at];
+    $v = "ragged" if $v ne "mixed" && $far ne $mine;
+    print $v eq "-/-" ? "plain\n" : "$v\n"; $found = 1; exit;
+    END { print "absent\n" if !$found }' "$1" "$2"
+}
+SPOON="$(T new-session -d -P -F '#{pane_id}' -s spoon -c "$FIX/plain" "sleep 900")"
+printf 'TS_SEARCH_PATHS=(%q)\nTS_COLOUR_RULES=("name:kettle:orange" "name:spoon:orange" "name:ladle:blue")\n' \
+  "$FIX/walk" > "$CONF"
+if start_picker; then ok; else bad "the picker draws with colour rules" "pane: [$(list)]"; fi
+row_paint="$(drawn paint '[TMUX] spoon')"
+case "$row_paint" in */*) ok ;; *) bad "setup: an orange rule paints a row" "spoon: $row_paint" ;; esac
+shows "an orange row with a mark keeps its paint after the mark" "$row_paint" "$(drawn paint '[TMUX] kettle')"
+mark_look="$(drawn glyph '[TMUX] kettle')"
+shows "the mark on an orange row sits on the row's background" "${row_paint%%/*}" "${mark_look%%/*}"
+if [ "${mark_look#*/}" != "${row_paint#*/}" ]; then ok
+else bad "the mark on an orange row has a colour of its own" "mark: $mark_look, row: $row_paint"; fi
+blue_paint="$(drawn paint '[TMUX] ladle')"
+mark_look="$(drawn glyph '[TMUX] ladle')"
+case "$blue_paint" in */*) ok ;; *) bad "a blue row with a mark keeps its paint after the mark" "ladle: $blue_paint" ;; esac
+shows "the mark on a blue row sits on the row's background" "${blue_paint%%/*}" "${mark_look%%/*}"
+quit
+printf 'TS_SEARCH_PATHS=(%q)\n' "$FIX/walk" > "$CONF"
+
+# ==========================================================================
+# The hook contract: silent, always exit 0, a no-op outside tmux.
+# ==========================================================================
+noisy=""
+for f in "$FIXTURES"/events/*.json; do
+  out="$(hook "$Q" < "$f" 2>&1)"; code=$?
+  [ -z "$out" ] && [ "$code" = 0 ] || noisy="$noisy $(basename "$f"):$code:[$out]"
+done
+if [ -z "$noisy" ]; then ok; else bad "every measured event leaves the hook silent, exit 0" "$noisy"; fi
+
+event "$Q" stop
+out="$(HOME="$HOME_DIR" XDG_STATE_HOME="$HOME_DIR/.local/state" TMUX= TMUX_PANE= \
+  "$HERE/claude-tmux-state" < "$FIXTURES/events/user-prompt-submit.json" 2>&1)"; code=$?
+if [ -z "$out" ] && [ "$code" = 0 ]; then ok; else bad "outside tmux the hook is silent, exit 0" "exit $code, said [$out]"; fi
+out="$(printf 'not json' | hook "$Q" 2>&1)"; code=$?
+if [ -z "$out" ] && [ "$code" = 0 ]; then ok; else bad "bad input leaves the hook silent, exit 0" "exit $code, said [$out]"; fi
+shows "and changes nothing" "●" "$(window_mark ladle sip)"
+out="$(hook %9999 < "$FIXTURES/events/user-prompt-submit.json" 2>&1)"; code=$?
+if [ -z "$out" ] && [ "$code" = 0 ]; then ok; else bad "a pane that is gone leaves the hook silent, exit 0" "exit $code, said [$out]"; fi
+if [ ! -s "$HOME_DIR/.local/state/claude-tmux/hook.err" ]; then ok
+else bad "nothing above is an error" "hook.err: [$(cat "$HOME_DIR/.local/state/claude-tmux/hook.err")]"; fi
+
+# ==========================================================================
+# The transcript watcher is brought back by any state event, not only by
+# SessionStart: it may have exited (no conversation left) or crashed.
+# ==========================================================================
+watchers_are() { [ "$(watchers)" = "$1" ]; }
+W="$(claude_session saucer rim)"
+until_ok 5 running_claude "$W" || bad "setup: the mock Claude runs in saucer" "it does not"
+# A conversation the watcher follows, started as Claude starts one.
+printf '{"session_id":"33333333-3333-4333-8333-333333333333","transcript_path":"%s","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' \
+  "$WORK/saucer.jsonl" "$FIX/plain" \
+  | HOME="$HOME_DIR" XDG_STATE_HOME="$HOME_DIR/.local/state" TMUX="$SOCKPATH,0,0" TMUX_PANE="$W" \
+    "$HERE/claude-tmux-track"
+until_ok 5 watchers_are 1 || bad "setup: SessionStart starts the watcher" "watchers: $(watchers)"
+pkill -f "claude-tmux-watch --run $SOCKPATH\$"
+until_ok 5 no_watcher || bad "setup: the watcher is gone" "watchers: $(watchers)"
+event "$W" user-prompt-submit
+if until_ok 5 watchers_are 1; then ok; else bad "a prompt submitted brings the watcher back" "watchers: $(watchers)"; fi
+T send-keys -t "$W" quit Enter
+
+# ==========================================================================
+# Both seats run the hook on every event it reads: the personal seat and the
+# template work seats are seeded from (the work seat also runs track, which
+# stamps the transcript the watcher follows).
+# ==========================================================================
+for settings in "$REPO/claude/.claude/settings.json" "$REPO/claude/work-seat/settings.json"; do
+  missing="$(python3 - "$settings" <<'PY'
+import json, sys
+hooks = json.load(open(sys.argv[1])).get("hooks", {})
+def runs(event, name):
+    return any(name in h.get("command", "") for group in hooks.get(event, []) for h in group.get("hooks", []))
+want = ["SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+        "PostToolUseFailure", "PostToolBatch", "PermissionRequest", "Stop", "StopFailure",
+        "Interrupt", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact"]
+gaps = [e for e in want if not runs(e, "claude-tmux-state")]
+if not runs("SessionStart", "claude-tmux-track"):
+    gaps.append("SessionStart:claude-tmux-track")
+print(" ".join(gaps))
+PY
+)"
+  if [ -z "$missing" ]; then ok
+  else bad "$(basename "$(dirname "$settings")")/settings.json runs the state hook on every event it reads" "missing: $missing"; fi
+done
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

@@ -76,7 +76,7 @@ the same day.
 12. As a Claude Code user, I want a *question* state while Claude is asking me something, so that a question waiting on me is visible from outside the session.
 13. As a Claude Code user, I want a *your turn* state once a turn has finished, so that I can see which conversations are waiting for my next prompt.
 14. As a Claude Code user, I want *your turn* to stay one state rather than aging into "idle", so that the display stays simple.
-15. As a Claude Code user, I want the number of running subagents shown beside *working*, so that I can tell a single turn from a fan-out.
+15. As a Claude Code user, I want the number of running subagents shown beside *working* and *your turn*, so that I can tell a single turn from a fan-out, and see subagents still at work after Claude has handed the turn back.
 16. As a Claude Code user, I want panes with no live conversation to show no state, so that shells and editors are not decorated with noise.
 17. As a Claude Code user, I want a state to count only while Claude is the pane's foreground program, so that a crashed or exited conversation never shows as *working* forever.
 18. As a tmux user, I want every session row to carry one glyph for its most urgent pane, so that I can find the session that needs me without moving the cursor.
@@ -187,21 +187,24 @@ the same day.
 
 ### Conversation state (ADR 0016)
 
-- Claude Code hooks stamp a pane option with the conversation state, alongside the existing `@claude_session` stamp. Transitions:
-  - UserPromptSubmit, PreToolUse, PostToolUse, PostToolBatch and Pre/PostCompact mean *working*.
-  - PermissionRequest means *needs permission*. The next PreToolUse, PostToolUse, Stop or Interrupt leaves it.
-  - Stop, StopFailure and Interrupt mean *your turn*.
-  - SubagentStart and SubagentStop keep a running count keyed by agent id.
+- Claude Code hooks stamp a pane option with the conversation state, alongside the existing `@claude_session` stamp. The transitions below are the ones measured on Claude Code 2.1.352 by logging every event while each state was triggered by hand (the captures are under `test-fixtures/claude-code-2.1.352/hooks/`):
+  - UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, PostToolBatch and Pre/PostCompact mean *working*. Any of them leaves *needs permission*; PostToolBatch is the only event when a prompt is refused with feedback.
+  - PermissionRequest means *needs permission*. Approving a prompt fires no event at all, so *needs permission* lasts until the approved tool finishes and its PostToolUse arrives: milliseconds for most tools, the whole run of a long command.
+  - *Question* is a PreToolUse for AskUserQuestion. Claude follows it with a PermissionRequest for the same tool, which therefore means *question*, not *needs permission*. Answering fires its PostToolUse; dismissing fires Interrupt.
+  - Stop, StopFailure and Interrupt mean *your turn*. Refusing a prompt or dismissing a question fires one Interrupt and nothing else.
+  - SessionStart from `startup` or `resume` means *your turn* (the prompt is waiting) and forgets any subagents: a conversation killed with `kill -9` sends no SessionEnd. From `/clear` it means *your turn*. Any other source, such as `compact`, changes nothing, since a compaction may come in the middle of a turn.
   - SessionEnd clears the state.
-  - *Question* is inferred from a PreToolUse matching AskUserQuestion, left by its PostToolUse.
-- **Measure before building.** The first build step is a throwaway logging hook on every event, while each state is triggered by hand once. It settles whether *question* is detectable and whether *needs permission* clears as expected. *Question* is dropped from the spec if it cannot be detected reliably.
+  - **Subagents.** An event carrying an `agent_id` is a subagent's, and never sets the conversation's state: subagents run in the background, so their tool calls arrive after the parent's Stop, while it sits at *your turn*. SubagentStart adds the id to a set of running subagents and SubagentStop removes it if present. It is a set, never a counter, because Claude also sends SubagentStop for side agents of its own that never had a SubagentStart. A subagent's PermissionRequest opens a prompt in the parent's pane, and the pane shows *needs permission* while any subagent's prompt is open; that subagent's next PreToolUse, PostToolUse(Failure) or PostToolBatch (a refusal) or its SubagentStop closes it.
+  - Notification and MessageDisplay are not used: the first arrives 6 s or 60 s late, the second says nothing about state.
+  - Not measured, because they never fired: PostToolUseFailure, StopFailure and Pre/PostCompact, which are read like their measured neighbours above, and SessionStart from `clear` or `compact`. Nor was auto permission mode: whether a PermissionRequest fires when auto mode decides without asking.
 - **Foreground guard.** Any reader treats a pane whose foreground command is not Claude as having no state, whatever is stamped. Claude is detected by its version-number process name, the same detector automatic-rename and the pills already use.
 - Hooks follow the existing hook contract: print nothing on success, always exit 0, no-op outside tmux, errors to the hook error log.
 
 ### Roll-up and glyphs
 
 - Urgency order: *needs permission* > *question* > *your turn* > *working* > none. A window takes its most urgent pane's state, and a session its most urgent window's.
-- Glyphs: `!` needs permission (red), `?` question (yellow), `●` your turn (green), `◐` working (blue), with the subagent count beside *working*. The colours are drawn as foreground so they never fight a colour rule's line background. The exact shades are chosen from a rendered sample on both a plain line and an orange colour-rule line, against the ADR 0014 lesson.
+- A window or session tied between panes in its most urgent state shows the subagents of all of those panes; a state shown without a count (*needs permission*, *question*) shows none, whichever pane has subagents.
+- Glyphs: `!` needs permission (red), `?` question (yellow), `●` your turn (green), `◐` working (blue), with the running subagent count beside *working* and *your turn* (`◐2`, `●1`). The colours are drawn as foreground so they never fight a colour rule's line background. The exact shades are chosen from a rendered sample on both a plain line and an orange colour-rule line, against the ADR 0014 lesson.
 
 ### Picker layout and behaviour
 
