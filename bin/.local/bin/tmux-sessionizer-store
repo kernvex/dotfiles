@@ -429,10 +429,11 @@ groups_rename() { # <old> <new>
 
 # A group's colour is put on the prompt bar of every conversation in its
 # sessions (ADR 0017), so it is one of Claude's own /color names. Of those, red,
-# yellow, purple and orange already mean something where the colour shows again,
-# on the window pills: red is needs-you, yellow and orange are a conversation
-# with no colour of its own, purple (mauve there) a window with no conversation.
-# A group in one of them would read as that, so they are refused.
+# yellow, purple and orange already mean something where the colour shows again
+# (CONTEXT.md, Group colour): red and yellow are "needs you" (the picker's glyphs
+# for a permission prompt and a question), purple (mauve on the window pills) a
+# window with no conversation, and orange a conversation with no colour. A group
+# in one of them would read as that, so they are refused.
 GROUP_COLOURS="blue green pink cyan"
 REFUSED_COLOURS="red yellow purple orange"
 

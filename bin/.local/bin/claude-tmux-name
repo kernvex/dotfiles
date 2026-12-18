@@ -193,7 +193,7 @@ deliver() { # <window-target>
   push_rename "$pane" "$final" "$win"
 }
 
-adopt() { # <pane> <typed> — Claude's /rename becomes the window's name
+take_claude_rename() { # <pane> <typed> — Claude's /rename becomes the window's name
   local pane="$1" typed="$2" cwd wid current final auto
   wid="$(tmux display -p -t "$pane" '#{window_id}')" || return 0
   # A window has one handle: its lowest-index Claude pane's, the pane
@@ -231,7 +231,7 @@ case "${1:-}" in
     ;;
   --from-claude)
     [ $# -ge 3 ] || { echo "usage: claude-tmux-name --from-claude <pane_id> <name>" >&2; exit 2; }
-    adopt "$2" "$3"
+    take_claude_rename "$2" "$3"
     ;;
   *)
     echo "usage: claude-tmux-name --resolve-name|--from-hook|--from-track|--from-claude <arg>" >&2

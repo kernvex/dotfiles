@@ -362,7 +362,7 @@ class Watcher:
             if handle is not None and handle != followed.handle:
                 followed.handle = handle
                 self.stamp(pane, "@claude_handle", handle)
-                self.adopt(pane, handle)
+                self.follow_rename(pane, handle)
             if colour is not None and colour != followed.colour:
                 old, followed.colour = followed.colour, colour
                 self.stamp_colour(pane, colour)
@@ -397,7 +397,7 @@ class Watcher:
                 del self.renames[pane]
             elif not any(p == pane for _, p, _ in self.children) and can_type(self.tmux, pane):
                 del self.renames[pane]
-                self.adopt(pane, handle)
+                self.follow_rename(pane, handle)
 
     def push_colour(self, pane, info, followed):
         """Type the group's colour into the pane if it is owed and the prompt is empty."""
@@ -542,7 +542,7 @@ class Watcher:
             owed.pop(pane, None)
         self.resets.discard(pane)
 
-    def adopt(self, pane, handle):
+    def follow_rename(self, pane, handle):
         """A /rename typed in Claude: the window follows, under the collision rule."""
         if not os.access(NAMER, os.X_OK):
             return
