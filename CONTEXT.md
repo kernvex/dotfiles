@@ -103,7 +103,47 @@ details, no decisions (those live in `docs/adr/`).
 
 - **Session candidate** — anything the picker offers: a walked directory, or a live
   tmux session shown as `[TMUX] <name>`. The current session is never a candidate —
-  you cannot jump to where you already are.
+  you cannot jump to where you already are. The one exception is a current session
+  that holds a mark: it stays on show in its numbered place, so that no other number
+  moves, but it cannot be chosen.
+
+- **Mark** — a numbered place in the picker held by one tmux session, named by both
+  the session's name and the directory it works in, since sibling sessions share a
+  directory and a directory alone cannot say which of them is meant. Harpoon's word, and
+  its guarantee: a number keeps meaning the same session after that session is killed
+  and after the server restarts, and jumping to a mark whose session is gone brings it
+  back under the same name in the same directory. Not *pinning*, which binds a Hyper
+  slot to a macOS window (below), and not tmux's own *marked pane*.
+
+- **Group** — a named set of related tmux sessions, put together by hand. A session
+  belongs to at most one. Relatedness is stated, never inferred: sibling sessions are
+  not a group merely because they share a directory. Membership outlives the session,
+  as a mark does: a member whose session is gone stays in its group and can be brought
+  back from there. A session that holds a mark is listed under its mark and not again
+  under its group.
+
+- **Group colour** — the colour a group may carry, worn on the prompt bar of every
+  conversation in its sessions, so that related work looks related wherever a
+  conversation is seen: in its pane, in Claude's agent view, and in the browser. Never
+  red or yellow, which mean "needs you"; never purple, which is what a window with no
+  conversation in it is drawn in; and never orange, which is a conversation with no
+  colour at all. More specific than a colour rule, so it wins on the prompt bar, while
+  the colour rule keeps the picker line.
+
+- **Conversation state** — what the conversation in a pane is doing at this moment:
+  *working* (a prompt or a tool is in flight), *needs permission* (a permission prompt
+  is open), *question* (Claude has asked you something), or *your turn* (it finished
+  and is waiting for the next prompt). A pane with no live conversation has no state.
+  While working, it also carries how many of its subagents are running.
+
+- **Most urgent state** — the one state a window or a session is shown with: the most
+  urgent among its panes', ranked *needs permission*, *question*, *your turn*,
+  *working*. What lets the picker say which session needs you without opening it.
+
+- **Preview** — the side panel beside the picker, describing the candidate under the
+  cursor: for a live session, its windows by index and handle, with the panes of any
+  split window beneath it and a state on each; for a walked directory, the repo's
+  branch and status, or the folder's contents when it is not a repo.
 
 - **Candidate path** — the absolute directory a session candidate stands for: the
   walked directory itself, or, for a live session, the directory that session works
@@ -143,7 +183,17 @@ details, no decisions (those live in `docs/adr/`).
 
 - **Handle** — the one name worn by both a tmux window and the conversation
   inside it: what `prefix+,` sets, what the window pill shows, and what is pushed
-  into Claude as `/rename`. One name in two places, kept equal.
+  into Claude as `/rename`. One name in two places, kept equal from either end: a
+  `/rename` inside Claude renames the window too. Never the session's name, which
+  only a session rename changes; a session holds many handles.
+
+- **Conversation colour** — the colour a conversation's prompt bar wears: its group's
+  colour, or one set by hand inside it, and orange when it has neither. Like the handle,
+  one value settable from either end: a colour set by hand in a grouped conversation
+  becomes the group's, unless it is one no group may take, in which case the
+  conversation is put back to the group's. Its window pill wears it too, except for a
+  colour no group may take: an ungrouped conversation keeps such a colour on its prompt
+  bar, and its pill stays orange.
 
 - **Conversation map** — the append-only record joining a conversation id to the
   pane, directory and handle it was last seen under, kept on disk as
@@ -233,6 +283,12 @@ details, no decisions (those live in `docs/adr/`).
 - **Pill** — one labelled, coloured capsule in the status bar naming a state that is true
   right now: PREFIX, COPY, VISUAL, SEARCH, LINE. Each owns a colour nothing else can be
   wearing at the same moment, so two lit pills are never ambiguous.
+
+- **Window pill** — a window's number-and-handle capsule in the status bar, coloured by
+  what runs in it rather than by a state: the conversation colour for a window whose
+  active pane holds a conversation, purple for any other window. Not a pill in the
+  sense above, so a window pill may share a colour with a lit pill without breaking that
+  rule's promise.
 
 ## Teaching terms
 
