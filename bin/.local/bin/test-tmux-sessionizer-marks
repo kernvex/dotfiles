@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests for the sessionizer's marks: the store, `prefix M`, and the Marks section
-# and digit jump in the picker, with the REAL fzf.
+# Tests for the sessionizer's marks: the store, `prefix M`, and the Marks section,
+# digit jump and ctrl-o edit in the picker, with the REAL fzf.
 #
 #   ./test-tmux-sessionizer-marks                       the sessionizer the store's links lead to
 #   TMUX_SESSIONIZER=<path> ./test-tmux-sessionizer-marks    any other copy
@@ -34,8 +34,9 @@ fi
 SESSIONIZER="$(cd -P "$(dirname "$SESSIONIZER")" && pwd)/$(basename "$SESSIONIZER")"
 command -v fzf >/dev/null 2>&1 || { echo "SKIP: no fzf, which is the point of this file"; exit 0; }
 
-# Nobody's own config, state or fzf options get a say.
-unset TMUX TMUX_PANE FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND
+# Nobody's own config, state, fzf options or editor get a say. An inherited
+# EDITOR would put the real nvim, with its real config, in front of the picker.
+unset TMUX TMUX_PANE FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND EDITOR VISUAL
 export SHELL=/bin/sh
 
 SOCK="marks-e2e-$$-$RANDOM"
@@ -304,6 +305,68 @@ are_rows "with no marks there is no header" \
   "[TMUX] alpha|[TMUX] beta|[TMUX] gamma|[TMUX] delta|$DIRS"
 T send-keys -t "$RUN" 1
 if until_ok 5 queried 1; then ok; else bad "with no marks a digit is typed" "query: [$(query)]"; fi
+quit
+
+# ==========================================================================
+# ctrl-o: the marks file in an editor, Harpoon's quick menu
+# ==========================================================================
+# NEVER THE REAL NVIM: it would load the user's config. The editor is a
+# stand-in that replaces the file it is given with $WORK/new-marks, the edit a
+# person would have made by hand. It writes down what it was handed, and whether
+# it had a terminal, because a real nvim on a pipe is no editor at all.
+mkdir -p "$WORK/editor"
+cat > "$WORK/editor/stand-in" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" > '$WORK/edited'
+if [ -t 0 ] && [ -t 1 ]; then on_tty=yes; else on_tty=no; fi
+echo "\$on_tty" > '$WORK/edited-on-tty'
+cat '$WORK/new-marks' > "\$1"
+EOF
+chmod +x "$WORK/editor/stand-in"
+T set-environment -g EDITOR "$WORK/editor/stand-in"
+footer_says() { T capture-pane -p -t "$RUN" 2>/dev/null | grep -qF "$1"; }
+edited_on_tty() { [ "$(cat "$WORK/edited-on-tty" 2>/dev/null)" = yes ]; }
+
+# Marks: 1 alpha, 2 host, 3 empty, 4 gamma. The hand edit moves gamma to 1 and
+# alpha to 3, and empties line 2, which unmarks host and leaves the number empty.
+printf 'alpha\t%s\nhost\t%s\n\ngamma\t%s\n' "$FIX/a" "$FIX/host" "$FIX/c" > "$MARKS"
+printf 'gamma\t%s\n\nalpha\t%s\n' "$FIX/c" "$FIX/a" > "$WORK/new-marks"
+start_picker
+if footer_says 'ctrl-o  edit marks'; then ok
+else bad "the footer names ctrl-o" "pane: [$(T capture-pane -p -t "$RUN" | grep -v '^ *$')]"; fi
+rm -f "$WORK/edited" "$WORK/edited-on-tty"
+T send-keys -t "$RUN" C-o
+if until_ok 10 edited_on_tty; then ok
+else bad "ctrl-o opens the editor on a terminal" "on a tty: [$(cat "$WORK/edited-on-tty" 2>/dev/null)]"; fi
+check "the editor is handed the marks file" "$MARKS" "$(cat "$WORK/edited" 2>/dev/null)"
+are_rows "after the edit the picker is back, the moved lines renumbered and the emptied one a gap" \
+  "Marks|1 [TMUX] gamma|2|3 [TMUX] alpha|[TMUX] beta|[TMUX] delta|$DIRS"
+leave 3
+if until_ok 10 on alpha; then ok; else bad "a digit jumps to the mark's new number" "client on: [$(current)]"; fi
+
+# --- Marks by hand from nothing: no file, no directory, no EDITOR ---
+# A store that has never been written has no directory yet, and the editor must
+# still be able to save. With EDITOR unset the editor is nvim, found on PATH,
+# which here is the stand-in again under that name. The PATH is the one given
+# to the tmux client that opens the window: a new pane takes PATH from the
+# client asking for it, and set-environment -g would be ignored, letting the
+# real nvim through.
+mkdir -p "$WORK/nvim-shim"
+ln -s "$WORK/editor/stand-in" "$WORK/nvim-shim/nvim"
+T set-environment -g -u EDITOR
+rm -f "$MARKS"; rmdir "$(dirname "$MARKS")"
+printf '\nbeta\t%s\n' "$FIX/b" > "$WORK/new-marks"
+PATH="$WORK/nvim-shim:$PATH" start_picker
+are_rows "with no marks file there is no Marks section" \
+  "[TMUX] alpha|[TMUX] beta|[TMUX] gamma|[TMUX] delta|$DIRS"
+if footer_says 'ctrl-o  edit marks'; then ok
+else bad "ctrl-o is offered before there is any mark" "pane: [$(T capture-pane -p -t "$RUN" | grep -v '^ *$')]"; fi
+rm -f "$WORK/edited" "$WORK/edited-on-tty"
+T send-keys -t "$RUN" C-o
+if until_ok 10 edited_on_tty; then ok
+else bad "with EDITOR unset, ctrl-o opens nvim" "on a tty: [$(cat "$WORK/edited-on-tty" 2>/dev/null)] pane: [$(T capture-pane -p -t "$RUN" 2>&1 | grep -v '^ *$')]"; fi
+are_rows "a mark written by hand into a new file is listed at its line" \
+  "Marks|1|2 [TMUX] beta|[TMUX] alpha|[TMUX] gamma|[TMUX] delta|$DIRS"
 quit
 
 check "nothing was written in the repo" "$repo_before" \
