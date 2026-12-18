@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# tmux-sessionizer-store — the sessionizer's marks, kept as plain text in
-# machine-local state, for `prefix M` and for the picker to read.
+# tmux-sessionizer-store — the sessionizer's marks and groups, kept as plain
+# text in machine-local state, for `prefix M`, `prefix G` and the picker.
 #
 #   tmux-sessionizer-store marks path               the marks file
 #   tmux-sessionizer-store marks list               N<TAB>name<TAB>dir, one per mark, by number
@@ -17,6 +17,25 @@
 #                                                   and says why on stderr: exit 1 when the
 #                                                   name is a session in another directory,
 #                                                   3 when the directory no longer exists
+#   tmux-sessionizer-store groups path              the groups file
+#   tmux-sessionizer-store groups list              group<TAB>name<TAB>dir, one per member, by group
+#                                                   in creation order, then by join order
+#   tmux-sessionizer-store groups names             each group with a member, in creation order,
+#                                                   then a tab and its colour if it has one
+#   tmux-sessionizer-store groups of <name> <dir>   the entry's group; exit 1 if it is in none
+#   tmux-sessionizer-store groups join <group> <name> <dir> [<name> <dir> ...]
+#                                                   puts each in the group (made if new), out of
+#                                                   any other; a group left empty is gone
+#   tmux-sessionizer-store groups leave <name> <dir> [<name> <dir> ...]
+#                                                   takes each out of its group
+#   tmux-sessionizer-store groups rename <old> <new>
+#                                                   a new name, members and order kept; exit 1 if
+#                                                   <new> is taken or <old> is not a group
+#   tmux-sessionizer-store groups choose <name> <dir> [<name> <dir> ...]
+#                                                   the chooser, on a terminal: a group, a new
+#                                                   name, (no group), or ctrl-r to rename
+#   tmux-sessionizer-store groups choose-pane <pane> the chooser for the pane's session; what
+#                                                   `prefix G` runs in a popup
 #
 # THE FILE: ${XDG_STATE_HOME:-~/.local/state}/tmux-sessionizer/marks. Line N is mark
 # N, as `<session name><TAB><directory>`; an empty line is an empty number. A mark is
@@ -33,13 +52,24 @@
 #
 # The marks are numbered 1-9 because each is one digit: a digit pressed on the
 # picker's empty search box jumps to its mark.
+#
+# THE GROUPS FILE sits beside it, .../tmux-sessionizer/groups. A group is a
+# header line, `[<name>]`, or `[<name>] <colour>` once it has a colour, and its
+# members are the lines under it, `<session name><TAB><directory>` as marks are,
+# in the order they joined. The groups come in the order they were made. A blank
+# line between groups is for the eye. A member is the pair too, and in one group
+# at most: an entry a hand edit lists twice is in the first group that lists it.
+# Lines that are neither are kept as written, and a group with no member left is
+# not written back. It reads with the marks file's forgiveness (~, trailing
+# blanks).
 set -uo pipefail
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-sessionizer"
 MARKS_FILE="$STATE_DIR/marks"
+GROUPS_FILE="$STATE_DIR/groups"
 MAX_MARKS=9
 
-usage() { sed -n '4,19p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '4,38p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # Sets $lines to the file, one element per line, nothing for a file not yet made.
 read_lines() {
@@ -192,6 +222,396 @@ toggle_pane() { # <pane id>
   fi
   return 0
 }
+
+# ---------------------------------------------------------------------------
+# Groups
+# ---------------------------------------------------------------------------
+# Read into parallel arrays, since bash 3.2 has no others: the groups by name in
+# file order ($g_names, $g_colours), every line under a header in file order
+# ($body) with the index of the group it sits under ($owner; -1 once removed),
+# and whatever comes before the first header ($pre), kept as written.
+GROUP_HEADER='^\[(.*)\]([[:space:]]+([A-Za-z]+))?[[:space:]]*$'
+
+groups_read() {
+  local i line g=-1
+  g_names=() g_colours=() pre=() body=() owner=()
+  read_lines "$GROUPS_FILE"
+  for ((i = 0; i < ${#lines[@]}; i++)); do
+    line="${lines[i]}"
+    if [[ "$line" != *$'\t'* && "$line" =~ $GROUP_HEADER ]]; then
+      group_index "${BASH_REMATCH[1]}" || {
+        g=${#g_names[@]}
+        g_names+=("${BASH_REMATCH[1]}")
+        g_colours+=("${BASH_REMATCH[3]}")
+      }
+    elif ((g < 0)); then
+      pre+=("$line")
+    elif ! is_blank "$line"; then
+      body+=("$line")
+      owner+=("$g")
+    fi
+  done
+}
+
+# Sets $g to the index of the group called $1, or fails.
+group_index() {
+  for ((g = 0; g < ${#g_names[@]}; g++)); do
+    [[ "${g_names[g]}" == "$1" ]] && return 0
+  done
+  g=-1
+  return 1
+}
+
+# A group with no member left is not written: it is gone.
+groups_write() {
+  local i j line has
+  lines=()
+  for ((i = 0; i < ${#pre[@]}; i++)); do lines+=("${pre[i]}"); done
+  for ((i = 0; i < ${#g_names[@]}; i++)); do
+    group_has_member "$i" || continue
+    ((${#lines[@]} > 0)) && ! is_blank "${lines[${#lines[@]} - 1]}" && lines+=("")
+    line="[${g_names[i]}]"
+    [[ -n "${g_colours[i]}" ]] && line="$line ${g_colours[i]}"
+    lines+=("$line")
+    for ((j = 0; j < ${#body[@]}; j++)); do
+      ((owner[j] == i)) && lines+=("${body[j]}")
+    done
+  done
+  write_lines "$GROUPS_FILE"
+}
+
+group_has_member() { # <group index>
+  local j name dir
+  for ((j = 0; j < ${#body[@]}; j++)); do
+    ((owner[j] == $1)) && parse_entry "${body[j]}" && return 0
+  done
+  return 1
+}
+
+# Sets $at to the group index holding the entry, or fails. An entry listed twice
+# (a hand edit) is in the first group that lists it.
+group_of() { # <name> <dir>
+  local j name dir
+  for ((at = 0; at < ${#g_names[@]}; at++)); do
+    for ((j = 0; j < ${#body[@]}; j++)); do
+      ((owner[j] == at)) && parse_entry "${body[j]}" && [[ "$name" == "$1" ]] && same_dir "$dir" "$2" && return 0
+    done
+  done
+  at=-1
+  return 1
+}
+
+# Takes the entry out of every group that lists it.
+group_remove() { # <name> <dir>
+  local j name dir
+  for ((j = 0; j < ${#body[@]}; j++)); do
+    ((owner[j] >= 0)) && parse_entry "${body[j]}" && [[ "$name" == "$1" ]] && same_dir "$dir" "$2" && owner[j]=-1
+  done
+  return 0
+}
+
+# A group's name is shown on a header and typed in a search, and "(no group)" is
+# the chooser's way out of every group.
+valid_group_name() {
+  [[ -n "$1" && "$1" != *[$'\t\n\037']* && "$1" != "(no group)" ]] || {
+    reason="a group needs a name, without tabs or newlines, and not \"(no group)\""
+    return 2
+  }
+}
+
+valid_entries() { # <name> <dir> [<name> <dir> ...]
+  (($# > 0 && $# % 2 == 0)) || { reason="a member needs a name and a directory"; return 2; }
+  while (($# > 0)); do
+    if [[ -z "$1" || -z "$2" || "$1$2" == *[$'\t\n']* ]]; then
+      reason="a member needs a name and a directory, without tabs or newlines"
+      return 2
+    fi
+    shift 2
+  done
+}
+
+# Puts every entry given in the group, made if it is new, at the end of it, and
+# out of any other: a session is in one group at most. A group left empty is
+# gone. Sets $verdicts, one line an entry, or fails with $reason set. Like
+# toggle, never to be run in a subshell.
+groups_join() { # <group> <name> <dir> [<name> <dir> ...]
+  local want="$1" target from made="" v
+  verdicts=() reason=""
+  shift
+  valid_group_name "$want" || return
+  valid_entries "$@" || return
+  groups_read
+  while (($# > 0)); do
+    group_index "$want" || {
+      g=${#g_names[@]}
+      g_names+=("$want")
+      g_colours+=("")
+      made=1
+    }
+    target=$g
+    if group_of "$1" "$2" && ((at == target)); then
+      verdicts+=("$1 is already in $want")
+    else
+      from=$at
+      group_remove "$1" "$2"
+      body+=("$1"$'\t'"$2")
+      owner+=("$target")
+      if ((from >= 0)); then
+        v="$1 moved from ${g_names[from]} to $want"
+        group_has_member "$from" || v="$v, which is gone now it is empty"
+      elif [[ -n "$made" ]]; then
+        v="$1 joined $want, a new group"
+      else
+        v="$1 joined $want"
+      fi
+      made=""
+      verdicts+=("$v")
+    fi
+    shift 2
+  done
+  groups_write || { reason="cannot write $GROUPS_FILE"; return 1; }
+}
+
+groups_leave() { # <name> <dir> [<name> <dir> ...]
+  local v
+  verdicts=() reason=""
+  valid_entries "$@" || return
+  groups_read
+  while (($# > 0)); do
+    if group_of "$1" "$2"; then
+      group_remove "$1" "$2"
+      v="$1 left ${g_names[at]}"
+      group_has_member "$at" || v="$v, which is gone now it is empty"
+      verdicts+=("$v")
+    else
+      verdicts+=("$1 is in no group")
+    fi
+    shift 2
+  done
+  groups_write || { reason="cannot write $GROUPS_FILE"; return 1; }
+}
+
+# A new name for a group, and nothing else: its members, their order, its colour
+# and its place among the groups stay as they are.
+groups_rename() { # <old> <new>
+  local old
+  verdicts=() reason=""
+  valid_group_name "$2" || return
+  groups_read
+  group_index "$1" || { reason="there is no group called $1"; return 1; }
+  old=$g
+  if [[ "$1" != "$2" ]] && group_index "$2"; then
+    reason="there is already a group called $2"
+    return 1
+  fi
+  g_names[old]="$2"
+  groups_write || { reason="cannot write $GROUPS_FILE"; return 1; }
+  verdicts+=("renamed $1 to $2")
+}
+
+# Every member, "<group>\t<name>\t<dir>", by group in creation order, then by
+# join order; an entry listed twice only under the first group listing it.
+groups_list() {
+  local i j name dir seen=$'\n' key
+  groups_read
+  for ((i = 0; i < ${#g_names[@]}; i++)); do
+    for ((j = 0; j < ${#body[@]}; j++)); do
+      ((owner[j] == i)) && parse_entry "${body[j]}" || continue
+      key="$name"$'\t'"${dir%/}"
+      [[ "$seen" == *$'\n'"$key"$'\n'* ]] && continue
+      seen="$seen$key"$'\n'
+      printf '%s\t%s\t%s\n' "${g_names[i]}" "$name" "$dir"
+    done
+  done
+}
+
+# Every group with a member, in creation order, as its name and, when it has
+# one, a tab and its colour.
+groups_names() {
+  local i
+  groups_read
+  for ((i = 0; i < ${#g_names[@]}; i++)); do
+    group_has_member "$i" || continue
+    if [[ -n "${g_colours[i]}" ]]; then
+      printf '%s\t%s\n' "${g_names[i]}" "${g_colours[i]}"
+    else
+      printf '%s\n' "${g_names[i]}"
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
+# The chooser: what `prefix G` opens, and what the picker opens for the rows
+# selected in it. A small fzf of the groups there are, in creation order, then
+# "(no group)", then -- once something is typed that is no group's name -- that
+# text as a new group. Enter puts every entry it was given there; "(no group)"
+# takes them out of theirs. ctrl-r renames the group under the cursor and comes
+# back here. Escape changes nothing.
+#
+# The typed text is a row of its own, and comes last, because a name typed for a
+# new group may be part of an old one's: typing "api" with "api work" there puts
+# the cursor on "api work", and the new "api" is one row down. --no-sort keeps
+# that order under a query; +x (no extended search) makes the typed row always
+# match its own query, whatever characters it holds.
+#
+# Rows are three fields split by the unit separator: what Enter means (g:<name>,
+# - for no group, +:<name> for a new one), what is shown, and a dim note shown
+# beside it but never searched. The row ends with a separator: fzf would run a
+# last field with none into the one before.
+# ---------------------------------------------------------------------------
+CHOOSER_FS=$'\037'
+
+chooser_rows() { # <the group of the one entry the chooser is for, or empty> <query>
+  local here="$1" query="$2" i note fs="$CHOOSER_FS" dim=$'\033[2m' plain=$'\033[m'
+  query="${query#"${query%%[![:space:]]*}"}"
+  query="${query%"${query##*[![:space:]]}"}"
+  groups_read
+  for ((i = 0; i < ${#g_names[@]}; i++)); do
+    group_has_member "$i" || continue
+    note=""
+    [[ -n "$here" && "${g_names[i]}" == "$here" ]] && note="$dim  current$plain"
+    printf 'g:%s%s%s%s%s%s\n' "${g_names[i]}" "$fs" "${g_names[i]}" "$fs" "$note" "$fs"
+  done
+  note=""
+  [[ -z "$here" && -n "${CHOOSER_ONE:-}" ]] && note="$dim  current$plain"
+  printf -- '-%s(no group)%s%s%s\n' "$fs" "$fs" "$note" "$fs"
+  if [[ -n "$query" ]] && valid_group_name "$query" 2>/dev/null && ! group_index "$query"; then
+    printf '+:%s%s%s%s%s%s\n' "$query" "$fs" "$query" "$fs" "$dim  new group$plain" "$fs"
+  fi
+  return 0
+}
+
+# Toasts what happened; the chooser has closed by the time anyone reads it.
+say() { tmux display-message "$1" 2>/dev/null; }
+
+say_verdicts() {
+  local i all="${verdicts[0]}"
+  for ((i = 1; i < ${#verdicts[@]}; i++)); do all="$all; ${verdicts[i]}"; done
+  say "$all"
+}
+
+# fzf runs the reload through $SHELL, which is fish at a prompt here; the reload
+# line is quoted for sh, so sh it is. Top down, whatever FZF_DEFAULT_OPTS says:
+# the rows are in an order (groups, then out of them, then new), and it reads
+# from the prompt down.
+chooser_fzf() {
+  SHELL=/bin/sh fzf --layout reverse --ansi --no-sort +x --delimiter "$CHOOSER_FS" --with-nth 2,3 --nth 1 --accept-nth 1 \
+    --print-query --expect ctrl-r "$@"
+}
+
+# The rename box: the old name to edit, Enter to keep what is typed, Escape back.
+# What came of it is $notice, for the chooser to show when it is back: a toast
+# now would sit on the status line while the popup is still up, and tmux holds
+# the popup's redraw until the message clears.
+rename_box() { # <group>
+  local out new
+  notice=""
+  out="$(SHELL=/bin/sh fzf --layout reverse --print-query --query "$1" --prompt "rename $1 to> " \
+    --footer 'enter  rename    esc  back' </dev/null)"
+  (($? == 130)) && return 0
+  new="${out%%$'\n'*}"
+  new="${new#"${new%%[![:space:]]*}"}"
+  new="${new%"${new##*[![:space:]]}"}"
+  [[ "$new" == "$1" ]] && return 0
+  if groups_rename "$1" "$new"; then notice="${verdicts[0]}"; else notice="$reason"; fi
+}
+
+groups_choose() { # <name> <dir> [<name> <dir> ...]
+  local here="" prompt self out rc query key pick reload notice="" header=()
+  valid_entries "$@" || { say "groups: $reason"; return 0; }
+  self="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  if (($# == 2)); then
+    export CHOOSER_ONE=1
+    prompt="group for $1> "
+  else
+    unset CHOOSER_ONE
+    prompt="group for $(($# / 2)) sessions> "
+  fi
+
+  while :; do
+    here=""
+    if [[ -n "${CHOOSER_ONE:-}" ]]; then
+      groups_read
+      group_of "$1" "$2" && here="${g_names[at]}"
+    fi
+    printf -v reload 'change:reload-sync(%q groups chooser-rows %q {q})' "$self" "$here"
+    header=()
+    [[ -n "$notice" ]] && header=(--header "$notice")
+    out="$(chooser_rows "$here" "" | chooser_fzf --prompt "$prompt" --bind "$reload" ${header[@]+"${header[@]}"} \
+      --footer 'enter  choose    ctrl-r  rename group')"
+    rc=$?
+    notice=""
+    ((rc == 130 || rc == 2)) && return 0
+    query="${out%%$'\n'*}" out="${out#*$'\n'}"
+    key="${out%%$'\n'*}" pick=""
+    [[ "$out" == *$'\n'* ]] && pick="${out#*$'\n'}"
+    pick="${pick%%$'\n'*}"
+
+    if [[ "$key" == ctrl-r ]]; then
+      [[ "$pick" == g:* ]] && rename_box "${pick#g:}"
+      continue
+    fi
+    # Enter with nothing listed under the query: the query is the name.
+    if [[ -z "$pick" ]]; then
+      query="${query#"${query%%[![:space:]]*}"}"
+      query="${query%"${query##*[![:space:]]}"}"
+      [[ -n "$query" ]] || continue
+      pick="+:$query"
+    fi
+    case "$pick" in
+    -) groups_leave "$@" ;;
+    *) groups_join "${pick#?:}" "$@" ;;
+    esac && say_verdicts || say "groups: $reason"
+    return 0
+  done
+}
+
+# What `prefix G` runs, in a popup: the chooser for the session the pane is in.
+# Always exits 0: a failure is said on the status line.
+groups_choose_pane() { # <pane id>
+  local said session path
+  said="$(tmux display-message -p -t "$1" "#{session_name}"$'\t'"#{session_path}" 2>/dev/null)"
+  session="${said%%$'\t'*}" path="${said#*$'\t'}"
+  if [[ -z "$said" || -z "$session" ]]; then
+    say "groups: no session for pane $1"
+    return 0
+  fi
+  groups_choose "$session" "$path"
+}
+
+groups_command() {
+  case "${1:-}" in
+  path)  printf '%s\n' "$GROUPS_FILE" ;;
+  list)  groups_list ;;
+  names) groups_names ;;
+  of)
+    [[ $# -eq 3 ]] || usage
+    groups_read
+    group_of "$2" "$3" || exit 1
+    printf '%s\n' "${g_names[at]}"
+    ;;
+  join | leave | rename)
+    local verb="$1"
+    shift
+    case "$verb" in
+    join)   (($# >= 3)) || usage; groups_join "$@" ;;
+    leave)  (($# >= 2)) || usage; groups_leave "$@" ;;
+    rename) (($# == 2)) || usage; groups_rename "$@" ;;
+    esac || { rc=$?; echo "tmux-sessionizer-store: $reason" >&2; exit $rc; }
+    printf '%s\n' "${verdicts[@]}"
+    ;;
+  choose)        shift; groups_choose "$@"; exit 0 ;;
+  choose-pane)   [[ $# -eq 2 ]] || usage; groups_choose_pane "$2"; exit 0 ;;
+  chooser-rows)  [[ $# -eq 3 ]] || usage; chooser_rows "$2" "$3" ;;
+  *) usage ;;
+  esac
+}
+
+if [[ "${1:-}" == groups ]]; then
+  shift
+  groups_command "$@"
+  exit 0
+fi
 
 if [[ "${1:-}" == resolve ]]; then
   [[ $# -eq 3 ]] || usage

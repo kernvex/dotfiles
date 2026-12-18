@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# Tests for the sessionizer's groups: the store, `prefix G`'s chooser, and the
+# group sections, tags and dead members in the picker, with the REAL fzf.
+#
+#   ./test-tmux-sessionizer-groups                       the sessionizer the store's links lead to
+#   TMUX_SESSIONIZER=<path> ./test-tmux-sessionizer-groups    any other copy
+#
+# exit 0 = pass
+#
+# TOLD WHERE THE SCRIPT LIVES for the reason test-tmux-sessionizer-colours is: the
+# sessionizer is a submodule, empty in a fresh worktree. A path that leads nowhere
+# FAILS rather than skips. The store is the one beside this file.
+#
+# THE STORE IS NEVER THE REAL ONE. XDG_STATE_HOME and HOME point into a temp dir,
+# for this process and, because `prefix G` runs through run-shell and a popup,
+# which the tmux SERVER spawns, for the server too: it is started with them in its
+# environment. A variable exported beside a client command never reaches either.
+#
+# TWO SCRATCH SERVERS, NEVER THE LIVE ONE. The outer one holds a real client
+# attached to the inner, so `prefix G` is a real key press through a real client,
+# its popup has a client to open on, and what the popup draws is read off the
+# outer pane, which is that client's screen.
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+HERE="$(dirname "$SELF")"
+REPO="$(cd -P "$HERE/../../.." && pwd)"
+STORE="$HERE/tmux-sessionizer-store"
+TMUX_CONF="$REPO/tmux/.tmux.conf"
+SESSIONIZER="${TMUX_SESSIONIZER:-$HERE/tmux-sessionizer}"
+if [ ! -x "$SESSIONIZER" ]; then
+  echo "FAIL: no sessionizer at $SESSIONIZER — set TMUX_SESSIONIZER to the one under test" >&2
+  exit 1
+fi
+SESSIONIZER="$(cd -P "$(dirname "$SESSIONIZER")" && pwd)/$(basename "$SESSIONIZER")"
+command -v fzf >/dev/null 2>&1 || { echo "SKIP: no fzf, which is the point of this file"; exit 0; }
+
+# Nobody's own config, state or fzf options get a say.
+unset TMUX TMUX_PANE FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND EDITOR VISUAL
+export SHELL=/bin/sh
+
+SOCK="groups-e2e-$$-$RANDOM"
+T()     { tmux -L "$SOCK" -f /dev/null "$@"; }
+OUTER() { tmux -L "$SOCK-outer" -f /dev/null "$@"; }
+WORK="$(mktemp -d)"
+cleanup() { OUTER kill-server 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$WORK"; }
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+ok()  { PASS=$((PASS + 1)); }
+bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n        %s\n' "$1" "$2"; }
+check() { # <test name> <want> <got>
+  if [ "$2" = "$3" ]; then ok; else bad "$1" "want: [$(printf '%s' "$2" | cat -vt)]  got: [$(printf '%s' "$3" | cat -vt)]"; fi; }
+
+until_ok() { local d=$(( $(date +%s) + $1 )); shift
+  while [ "$(date +%s)" -lt "$d" ]; do "$@" && return 0; sleep 0.1; done; return 1; }
+
+# Physical, because mktemp answers through a symlink (/var is /private/var here).
+WORK="$(cd -P "$WORK" && pwd)"
+export HOME="$WORK/home" XDG_STATE_HOME="$WORK/state"
+GROUPS_FILE="$XDG_STATE_HOME/tmux-sessionizer/groups"
+MARKS="$XDG_STATE_HOME/tmux-sessionizer/marks"
+FIX="$WORK/fix"
+mkdir -p "$HOME" "$FIX/a" "$FIX/b" "$FIX/c" "$FIX/d" "$FIX/e" "$FIX/host" "$FIX/dirs/zinc"
+
+repo_before="$(git -C "$REPO" status --porcelain --untracked-files=all 2>/dev/null)"
+
+# ==========================================================================
+# The store, through its command
+# ==========================================================================
+S() { "$STORE" "$@"; }
+tab=$'\t'
+
+out="$(S groups list)"; rc=$?
+check "an empty store lists no groups" "" "$out"
+check "listing an empty store exits 0" 0 "$rc"
+check "the groups file lives beside the marks" "$GROUPS_FILE" "$(S groups path)"
+
+out="$(S groups join "api work" alpha "$FIX/a")"; rc=$?
+check "joining a group that does not exist makes it" "alpha joined api work, a new group" "$out"
+check "joining exits 0" 0 "$rc"
+S groups join "api work" beta "$FIX/b" >/dev/null
+S groups join docs gamma "$FIX/c" >/dev/null
+check "members are listed by group, in creation order, then join order" \
+  "api work${tab}alpha$tab$FIX/a"$'\n'"api work${tab}beta$tab$FIX/b"$'\n'"docs${tab}gamma$tab$FIX/c" "$(S groups list)"
+check "the file is plain text, a header per group and a member per line" \
+  "[api work]"$'\n'"alpha$tab$FIX/a"$'\n'"beta$tab$FIX/b"$'\n\n'"[docs]"$'\n'"gamma$tab$FIX/c" "$(cat "$GROUPS_FILE")"
+check "the groups are named in creation order" "api work"$'\n'"docs" "$(S groups names)"
+check "an entry's group is found by name and directory" "api work" "$(S groups of beta "$FIX/b")"
+check "and with a trailing / on the directory" "api work" "$(S groups of beta "$FIX/b/")"
+S groups of beta "$FIX/c" >/dev/null 2>&1
+check "the same name in another directory is in no group" 1 "$?"
+
+out="$(S groups join "api work" alpha "$FIX/a")"; rc=$?
+check "joining the group it is in says so" "alpha is already in api work" "$out"
+check "and exits 0" 0 "$rc"
+
+# A session is in one group at most: joining another moves it, to the end.
+out="$(S groups join docs alpha "$FIX/a")"
+check "joining another group moves it" "alpha moved from api work to docs" "$out"
+check "a moved member joins at the end" \
+  "api work${tab}beta$tab$FIX/b"$'\n'"docs${tab}gamma$tab$FIX/c"$'\n'"docs${tab}alpha$tab$FIX/a" "$(S groups list)"
+
+# Sibling sessions in one directory are separate entries.
+S groups join docs delta "$FIX/a" >/dev/null
+check "a sibling in the same directory is a member of its own" "docs" "$(S groups of delta "$FIX/a")"
+S groups leave delta "$FIX/a" >/dev/null
+check "and leaving takes only it" "docs" "$(S groups of alpha "$FIX/a")"
+
+out="$(S groups leave gamma "$FIX/c")"; rc=$?
+check "leaving says so" "gamma left docs" "$out"
+check "leaving exits 0" 0 "$rc"
+out="$(S groups leave gamma "$FIX/c")"; rc=$?
+check "leaving when in no group says so" "gamma is in no group" "$out"
+check "and exits 0" 0 "$rc"
+
+# A group nobody is left in is gone, header and all.
+out="$(S groups leave beta "$FIX/b")"
+check "the last member leaving removes the group" "beta left api work, which is gone now it is empty" "$out"
+check "an empty group is not named" "docs" "$(S groups names)"
+check "nor kept in the file" "[docs]"$'\n'"alpha$tab$FIX/a" "$(cat "$GROUPS_FILE")"
+S groups join "api work" beta "$FIX/b" >/dev/null
+check "a group made again is made last" "docs"$'\n'"api work" "$(S groups names)"
+out="$(S groups join docs beta "$FIX/b")"
+check "moving the last member out removes the group it left" \
+  "beta moved from api work to docs, which is gone now it is empty" "$out"
+check "so only the group it went to is left" "docs" "$(S groups names)"
+
+# Several at once, for the picker's own grouping key (ticket 11): every pair
+# given joins, in the order given.
+S groups join ops gamma "$FIX/c" delta "$FIX/d" alpha "$FIX/a" > "$WORK/out"; rc=$?
+check "several sessions join a group in one call" \
+  "docs${tab}beta$tab$FIX/b"$'\n'"ops${tab}gamma$tab$FIX/c"$'\n'"ops${tab}delta$tab$FIX/d"$'\n'"ops${tab}alpha$tab$FIX/a" "$(S groups list)"
+check "and it exits 0" 0 "$rc"
+check "each is reported" 3 "$(wc -l < "$WORK/out" | tr -d ' ')"
+S groups leave gamma "$FIX/c" delta "$FIX/d" >/dev/null
+check "several leave in one call" "ops${tab}alpha$tab$FIX/a" "$(S groups list | grep '^ops')"
+
+# Renaming keeps the members, their order and the group's place.
+S groups join ops gamma "$FIX/c" >/dev/null
+out="$(S groups rename docs "write ups")"; rc=$?
+check "renaming says so" "renamed docs to write ups" "$out"
+check "renaming exits 0" 0 "$rc"
+check "a renamed group keeps its place and its members in order" \
+  "write ups${tab}beta$tab$FIX/b"$'\n'"ops${tab}alpha$tab$FIX/a"$'\n'"ops${tab}gamma$tab$FIX/c" "$(S groups list)"
+S groups rename ops "write ups" >/dev/null 2>"$WORK/err"
+check "renaming onto a group that exists is refused" 1 "$?"
+check "and says why" 1 "$(grep -c 'already a group called write ups' "$WORK/err")"
+S groups rename nothing else >/dev/null 2>&1
+check "renaming a group that does not exist is refused" 1 "$?"
+S groups rename ops "" >/dev/null 2>&1;            check "a group needs a name" 2 "$?"
+S groups rename ops "(no group)" >/dev/null 2>&1;  check "(no group) is no name for a group" 2 "$?"
+S groups join "a${tab}b" alpha "$FIX/a" >/dev/null 2>&1; check "a group name has no tab" 2 "$?"
+S groups join ops "" "$FIX/a" >/dev/null 2>&1;     check "a member needs a name" 2 "$?"
+S groups join ops alpha >/dev/null 2>&1;           check "a member needs a directory" 2 "$?"
+check "refusals change nothing" \
+  "write ups${tab}beta$tab$FIX/b"$'\n'"ops${tab}alpha$tab$FIX/a"$'\n'"ops${tab}gamma$tab$FIX/c" "$(S groups list)"
+
+# Room for a group's colour (ticket 15): written after the header, kept by every
+# change, and named with the group.
+printf '[write ups] blue\nbeta\t%s\n\n[ops]\nalpha\t%s\ngamma\t%s\n' "$FIX/b" "$FIX/a" "$FIX/c" > "$GROUPS_FILE"
+check "a group's colour is named with it" "write ups${tab}blue"$'\n'"ops" "$(S groups names)"
+S groups rename "write ups" docs >/dev/null
+S groups join docs delta "$FIX/d" >/dev/null
+check "a colour survives a rename and a join" "docs${tab}blue"$'\n'"ops" "$(S groups names)"
+
+# The file is plain text, for hand edits: a ~ is home, a line that is not a
+# member is kept as written, and an entry listed twice is in its first group.
+printf '# my groups\n[one]\nalpha\t~/x\nnot a member\n\n[two]\nalpha\t%s/x\nbeta\t%s\n' "$HOME" "$FIX/b" > "$GROUPS_FILE"
+check "a hand-edited file is read forgivingly" \
+  "one${tab}alpha$tab$HOME/x"$'\n'"two${tab}beta$tab$FIX/b" "$(S groups list)"
+S groups join two gamma "$FIX/c" >/dev/null
+check "a line that is not a member is kept as written" 1 "$(grep -cx 'not a member' "$GROUPS_FILE")"
+check "and so is a comment" 1 "$(grep -cx '# my groups' "$GROUPS_FILE")"
+S groups join two alpha "$HOME/x" >/dev/null
+check "joining takes an entry out of every group that listed it" \
+  "two${tab}beta$tab$FIX/b"$'\n'"two${tab}gamma$tab$FIX/c"$'\n'"two${tab}alpha$tab$HOME/x" "$(S groups list)"
+rm -f "$GROUPS_FILE"
+
+check "the store defaults to ~/.local/state" "$HOME/.local/state/tmux-sessionizer/groups" \
+  "$(env -u XDG_STATE_HOME "$STORE" groups path)"
+
+# ==========================================================================
+# prefix G, pressed through a real client, and the chooser it opens
+# ==========================================================================
+# The binding is taken out of the shipped tmux.conf, one line, and loaded into a
+# server that knows nothing else. It names $HOME/.local/bin, which tmux expands
+# from the server's environment when the line is loaded: the scratch HOME's,
+# linked to the store beside this file.
+mkdir -p "$HOME/.local/bin"
+ln -s "$STORE" "$HOME/.local/bin/tmux-sessionizer-store"
+grep -E '^bind(-key)? +G ' "$TMUX_CONF" > "$WORK/bind-G.tmux"
+check "tmux.conf binds prefix G" 1 "$(wc -l < "$WORK/bind-G.tmux" | tr -d ' ')"
+
+T new-session -d -s host -c "$FIX/host" -x 160 -y 45 "sleep 900" \
+  || { echo "could not start scratch server"; exit 1; }
+T set -g status off
+T set -g display-time 30000
+T source-file "$WORK/bind-G.tmux" || bad "the G binding loads" "tmux would not source it"
+live() { T new-session -d -s "$1" -c "$2" "sleep 900"; }
+live alpha "$FIX/a"; live beta "$FIX/b"; live gamma "$FIX/c"; live delta "$FIX/d"
+OUTER new-session -d -x 160 -y 45 "tmux -L $SOCK attach -t host"
+attached() { [ -n "$(T list-clients -F x 2>/dev/null)" ]; }
+until_ok 10 attached || { echo "FAIL: no client attached to the scratch server"; exit 1; }
+
+current() { T list-clients -F '#{client_session}'; }
+on()      { [ "$(current)" = "$1" ]; }
+screen()  { OUTER capture-pane -p; }
+shown()   { screen | grep -v '^ *$'; }
+toasted() { screen | grep -qF -- "$1"; }
+# A message stays up for display-time, so the one before is replaced first.
+wipe() { T display-message -c "$(T list-clients -F '#{client_name}' | head -1)" "(no message)"; until_ok 5 toasted '(no message)'; }
+said() { # <test name> <text>
+  if until_ok 5 toasted "$2"; then ok; else bad "$1" "screen: [$(shown)]"; fi; }
+group_is() { [ "$(S groups of "$1" "$2" 2>/dev/null)" = "$3" ]; }
+in_group() { # <test name> <name> <dir> <group>
+  if until_ok 5 group_is "$2" "$3" "$4"; then ok; else bad "$1" "groups: [$(cat "$GROUPS_FILE" 2>/dev/null)]"; fi; }
+
+# The chooser's rows, first to last, joined by |: the popup's list, read off the
+# client's screen between its borders, after fzf's gutter. fzf lists from the
+# prompt outwards, so a row's place is its distance from the prompt line,
+# whichever way the picker faces (FZF_DEFAULT_OPTS may turn it at home).
+chooser_rows() {
+  screen | sed -e 's/^ *│//' -e 's/│ *$//' | awk '
+    /^(group for .*|rename .* to)>/ { prompt = NR }
+    { text[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        t = text[i]
+        if (sub(/^▌ /, "", t) == 0) continue
+        sub(/ *$/, "", t)
+        printf "%d %s\n", (i > prompt ? i - prompt : prompt - i), t
+      }
+    }' | sort -n | cut -d' ' -f2- | paste -sd'|' -
+}
+has_chooser_rows() { [ "$(chooser_rows)" = "$1" ]; }
+chooser_shows() { # <test name> <rows>
+  if until_ok 5 has_chooser_rows "$2"; then ok; else bad "$1" "rows: [$(chooser_rows)] screen: [$(shown)]"; fi; }
+chooser_open()   { toasted "group for $1>"; }
+chooser_closed() { ! screen | grep -q 'group for .*>'; }
+press_G() { # <session>
+  T switch-client -t "=$1"; until_ok 5 on "$1"
+  wipe
+  OUTER send-keys C-b G
+  if until_ok 10 chooser_open "$1"; then ok; else bad "prefix G opens the chooser in $1" "screen: [$(shown)]"; fi
+}
+type_in() { OUTER send-keys -l "$1"; }
+key()     { OUTER send-keys "$@"; }
+closes()  { # <test name>
+  if until_ok 5 chooser_closed; then ok; else bad "$1" "screen: [$(shown)]"; fi; }
+
+# --- A new group, by typing its name ---
+press_G alpha
+chooser_shows "with no groups, the chooser offers only (no group), alpha's own" "(no group)  current"
+type_in "api work"
+chooser_shows "a typed name is offered as a new group" "api work  new group"
+key Enter
+in_group "Enter on a typed name puts the session in that new group" alpha "$FIX/a" "api work"
+said "the chooser says what it did" "alpha joined api work, a new group"
+closes "the chooser closes once a group is chosen"
+check "prefix G leaves the pane alone" "" "$(T capture-pane -p -t alpha | tr -d ' \n')"
+
+# --- An existing group, by Enter on its row ---
+press_G beta
+chooser_shows "the chooser lists the groups there are, then (no group)" "api work|(no group)  current"
+key Enter
+in_group "Enter on a group's row joins it" beta "$FIX/b" "api work"
+said "joining is said" "beta joined api work"
+
+# --- A typed name that is part of an existing group's: the group comes first,
+# the new name is one row down ---
+press_G gamma
+type_in api
+chooser_shows "a name inside an existing one lists the group, then the new name" "api work|api  new group"
+key Down Enter
+in_group "the typed name below an existing group makes a new group" gamma "$FIX/c" "api"
+press_G delta
+type_in api
+chooser_shows "an existing group's name is not offered as new" "api work|api"
+key Enter
+in_group "Enter on the first match joins the existing group" delta "$FIX/d" "api work"
+
+# --- Moving: the group a session is in is marked, and choosing another moves it ---
+press_G alpha
+chooser_shows "the session's own group is marked" "api work  current|api|(no group)"
+key Down Enter
+in_group "choosing another group moves the session" alpha "$FIX/a" "api"
+said "moving is said" "alpha moved from api work to api"
+check "a session is in one group at most" 1 "$(grep -c "^alpha$tab" "$GROUPS_FILE")"
+
+# --- (no group): out of the group, and an empty group is gone ---
+press_G beta
+type_in "(no"
+chooser_shows "(no group) can be typed for" "(no group)"
+key Enter
+if until_ok 5 sh -c "! '$STORE' groups of beta '$FIX/b' >/dev/null 2>&1"; then ok
+else bad "(no group) takes the session out of its group" "groups: [$(cat "$GROUPS_FILE")]"; fi
+said "leaving is said" "beta left api work"
+press_G delta
+key Down Down Enter
+said "the last member leaving says the group is gone" "delta left api work, which is gone now it is empty"
+check "a group with no members is gone" "api" "$(S groups names)"
+
+# --- Escape changes nothing ---
+before="$(cat "$GROUPS_FILE")"
+press_G gamma
+type_in zzz
+chooser_shows "a name nothing matches is offered alone" "zzz  new group"
+key Escape
+closes "Escape closes the chooser"
+check "Escape changes nothing" "$before" "$(cat "$GROUPS_FILE")"
+
+# --- ctrl-r renames the group under the cursor, members and order untouched ---
+S groups join ops beta "$FIX/b" >/dev/null
+before="$(S groups list)"
+press_G gamma
+chooser_shows "the chooser for a session in a group" "api  current|ops|(no group)"
+key C-r
+if until_ok 5 toasted "rename api to> api"; then ok; else bad "ctrl-r asks for the group's new name" "screen: [$(shown)]"; fi
+key C-u; type_in backend; key Enter
+chooser_shows "after a rename the chooser is back, the group renamed in its place" "backend  current|ops|(no group)"
+if toasted "renamed api to backend"; then ok; else bad "the chooser says it renamed" "screen: [$(shown)]"; fi
+check "a rename keeps the members, in order, and the group's place" \
+  "$(printf '%s\n' "$before" | sed 's/^api\t/backend\t/')" "$(S groups list)"
+before="$(cat "$GROUPS_FILE")"
+key C-r
+until_ok 5 toasted "rename backend to>"
+key C-u; type_in ops; key Enter
+said "a rename onto a group that exists is refused, and the chooser says why" "there is already a group called ops"
+chooser_shows "a refused rename changes nothing in the chooser" "backend  current|ops|(no group)"
+key Down C-r
+until_ok 5 toasted "rename ops to>"
+key Escape
+chooser_shows "Escape in the rename box goes back to the chooser" "backend  current|ops|(no group)"
+key Down Down C-r
+sleep 0.5
+chooser_shows "ctrl-r on (no group) renames nothing" "backend  current|ops|(no group)"
+key Escape
+closes "Escape after renaming closes the chooser"
+check "refused and abandoned renames change nothing" "$before" "$(cat "$GROUPS_FILE")"
+check "the chooser never touched the session" "gamma" "$(current)"
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
