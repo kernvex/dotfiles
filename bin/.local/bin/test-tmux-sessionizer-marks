@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# Tests for the sessionizer's marks: the store, `prefix M`, and the Marks section
+# and digit jump in the picker, with the REAL fzf.
+#
+#   ./test-tmux-sessionizer-marks                       the sessionizer the store's links lead to
+#   TMUX_SESSIONIZER=<path> ./test-tmux-sessionizer-marks    any other copy
+#
+# exit 0 = pass
+#
+# TOLD WHERE THE SCRIPT LIVES for the reason test-tmux-sessionizer-colours is: the
+# sessionizer is a submodule, empty in a fresh worktree. A path that leads nowhere
+# FAILS rather than skips. The store is the one beside this file.
+#
+# THE STORE IS NEVER THE REAL ONE. XDG_STATE_HOME and HOME point into a temp dir,
+# for this process and, because `prefix M` runs through run-shell, which the tmux
+# SERVER spawns, for the server too: it is started with them in its environment.
+# A variable exported beside a client command never reaches run-shell.
+#
+# TWO SCRATCH SERVERS, NEVER THE LIVE ONE. The outer one holds a real client
+# attached to the inner, so `prefix M` is a real key press through a real client,
+# and a jump has a client to move.
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+HERE="$(dirname "$SELF")"
+REPO="$(cd -P "$HERE/../../.." && pwd)"
+STORE="$HERE/tmux-sessionizer-store"
+TMUX_CONF="$REPO/tmux/.tmux.conf"
+SESSIONIZER="${TMUX_SESSIONIZER:-$HERE/tmux-sessionizer}"
+if [ ! -x "$SESSIONIZER" ]; then
+  echo "FAIL: no sessionizer at $SESSIONIZER — set TMUX_SESSIONIZER to the one under test" >&2
+  exit 1
+fi
+SESSIONIZER="$(cd -P "$(dirname "$SESSIONIZER")" && pwd)/$(basename "$SESSIONIZER")"
+command -v fzf >/dev/null 2>&1 || { echo "SKIP: no fzf, which is the point of this file"; exit 0; }
+
+# Nobody's own config, state or fzf options get a say.
+unset TMUX TMUX_PANE FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND
+export SHELL=/bin/sh
+
+SOCK="marks-e2e-$$-$RANDOM"
+T()     { tmux -L "$SOCK" -f /dev/null "$@"; }
+OUTER() { tmux -L "$SOCK-outer" -f /dev/null "$@"; }
+WORK="$(mktemp -d)"
+cleanup() { OUTER kill-server 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$WORK"; }
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+ok()  { PASS=$((PASS + 1)); }
+bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n        %s\n' "$1" "$2"; }
+check() { # <test name> <want> <got>
+  if [ "$2" = "$3" ]; then ok; else bad "$1" "want: [$(printf '%s' "$2" | cat -vt)]  got: [$(printf '%s' "$3" | cat -vt)]"; fi; }
+
+until_ok() { local d=$(( $(date +%s) + $1 )); shift
+  while [ "$(date +%s)" -lt "$d" ]; do "$@" && return 0; sleep 0.1; done; return 1; }
+
+# Physical, because mktemp answers through a symlink (/var is /private/var here).
+WORK="$(cd -P "$WORK" && pwd)"
+export HOME="$WORK/home" XDG_STATE_HOME="$WORK/state"
+MARKS="$XDG_STATE_HOME/tmux-sessionizer/marks"
+FIX="$WORK/fix"
+mkdir -p "$HOME" "$FIX/a" "$FIX/b" "$FIX/c" "$FIX/d" "$FIX/host" "$FIX/dirs/zinc"
+
+repo_before="$(git -C "$REPO" status --porcelain --untracked-files=all 2>/dev/null)"
+
+# ==========================================================================
+# The store, through its command
+# ==========================================================================
+S() { "$STORE" "$@"; }
+tab=$'\t'
+
+# A store that has never been written lists nothing, and says so with 0.
+out="$(S marks list)"; rc=$?
+check "an empty store lists no marks" "" "$out"
+check "listing an empty store exits 0" 0 "$rc"
+check "the marks file lives under the state directory" "$MARKS" "$(S marks path)"
+
+out="$(S marks toggle alpha "$FIX/a")"; rc=$?
+check "the first mark takes number 1" "marked 1" "$out"
+check "marking exits 0" 0 "$rc"
+S marks toggle beta "$FIX/b" >/dev/null
+S marks toggle gamma "$FIX/c" >/dev/null
+check "line N of the file is mark N, as name and directory" \
+  "alpha$tab$FIX/a"$'\n'"beta$tab$FIX/b"$'\n'"gamma$tab$FIX/c" "$(cat "$MARKS")"
+
+out="$(S marks toggle beta "$FIX/b")"; rc=$?
+check "toggling a marked session unmarks it" "unmarked 2" "$out"
+check "unmarking exits 0" 0 "$rc"
+check "unmarking leaves an empty line, and later marks keep their numbers" \
+  "alpha$tab$FIX/a"$'\n\n'"gamma$tab$FIX/c" "$(cat "$MARKS")"
+check "the list skips the gap" "1${tab}alpha$tab$FIX/a"$'\n'"3${tab}gamma$tab$FIX/c" "$(S marks list)"
+
+check "the next mark fills the lowest free number" "marked 2" "$(S marks toggle delta "$FIX/d")"
+check "a number names its mark" "delta$tab$FIX/d" "$(S marks get 2)"
+S marks get 7 >/dev/null 2>&1; check "an empty number is not a mark" 1 "$?"
+
+# A mark is the pair: the same name in another directory is another mark.
+check "the same name in another directory is a mark of its own" "marked 4" "$(S marks toggle alpha "$FIX/b")"
+S marks toggle alpha "$FIX/b" >/dev/null
+
+# The last mark going takes its trailing gap with it; nothing is left behind.
+S marks toggle gamma "$FIX/c" >/dev/null
+check "unmarking the highest number leaves no trailing empty lines" \
+  "alpha$tab$FIX/a"$'\n'"delta$tab$FIX/d" "$(cat "$MARKS")"
+
+# Nine and no more: one digit each.
+for n in 3 4 5 6 7 8 9; do S marks toggle "s$n" "$FIX/a" >/dev/null; done
+out="$(S marks toggle s10 "$FIX/a" 2>"$WORK/err")"; rc=$?
+check "a tenth mark is refused" 1 "$rc"
+check "a refused mark says why" 1 "$(grep -c 'all nine' "$WORK/err")"
+check "a refused mark changes nothing" 9 "$(wc -l < "$MARKS" | tr -d ' ')"
+
+# The file is for hand-editing too (ticket 09): a line it cannot read is left
+# exactly as it is, and its number is not handed out.
+printf 'alpha\t%s\nnot a mark\n\n' "$FIX/a" > "$MARKS"
+check "a line that is not a mark is not listed" "1${tab}alpha$tab$FIX/a" "$(S marks list)"
+check "a line that is not a mark keeps its number" "marked 3" "$(S marks toggle beta "$FIX/b")"
+check "a line that is not a mark is left as written" "not a mark" "$(sed -n 2p "$MARKS")"
+rm -f "$MARKS"
+
+# Without XDG_STATE_HOME the store is under ~/.local/state, as XDG says.
+check "the store defaults to ~/.local/state" "$HOME/.local/state/tmux-sessionizer/marks" \
+  "$(env -u XDG_STATE_HOME "$STORE" marks path)"
+
+# ==========================================================================
+# prefix M, pressed through a real client
+# ==========================================================================
+# The binding is taken out of the shipped tmux.conf, one line, and loaded into a
+# server that knows nothing else, so the key under test is the one that ships and
+# nothing else in that file gets a say. It names ~/.local/bin, which is the scratch
+# HOME's, linked to the store beside this file.
+mkdir -p "$HOME/.local/bin"
+ln -s "$STORE" "$HOME/.local/bin/tmux-sessionizer-store"
+grep -E '^bind(-key)? +M ' "$TMUX_CONF" > "$WORK/bind-M.tmux"
+check "tmux.conf binds prefix M" 1 "$(wc -l < "$WORK/bind-M.tmux" | tr -d ' ')"
+
+T new-session -d -s host -c "$FIX/host" -x 160 -y 45 "sleep 900" \
+  || { echo "could not start scratch server"; exit 1; }
+T set -g status off
+T source-file "$WORK/bind-M.tmux" || bad "the M binding loads" "tmux would not source it"
+live() { T new-session -d -s "$1" -c "$2" "sleep 900"; }
+live alpha "$FIX/a"; live beta "$FIX/b"; live gamma "$FIX/c"; live delta "$FIX/d"
+OUTER new-session -d -x 160 -y 45 "tmux -L $SOCK attach -t host"
+attached() { [ -n "$(T list-clients -F x 2>/dev/null)" ]; }
+until_ok 10 attached || { echo "FAIL: no client attached to the scratch server"; exit 1; }
+
+current() { T list-clients -F '#{client_session}'; }
+on()      { [ "$(current)" = "$1" ]; }
+is_mark() { [ "$(S marks get "$1" 2>/dev/null)" = "$2$tab$3" ]; }
+not_mark() { ! S marks get "$1" >/dev/null 2>&1; }
+# prefix M in <session>: the client goes there, then the two keys go through it.
+press_M() { # <session>
+  T switch-client -t "=$1"; until_ok 5 on "$1"
+  OUTER send-keys C-b M
+}
+
+press_M alpha
+if until_ok 5 is_mark 1 alpha "$FIX/a"; then ok
+else bad "prefix M marks the current session at 1" "marks: [$(cat "$MARKS" 2>/dev/null)]"; fi
+press_M host;  until_ok 5 is_mark 2 host "$FIX/host"
+press_M beta;  until_ok 5 is_mark 3 beta "$FIX/b"
+press_M gamma
+if until_ok 5 is_mark 4 gamma "$FIX/c"; then ok
+else bad "prefix M marks at the lowest free number" "marks: [$(cat "$MARKS" 2>/dev/null)]"; fi
+press_M beta
+if until_ok 5 not_mark 3; then ok
+else bad "prefix M on a marked session unmarks it" "marks: [$(cat "$MARKS" 2>/dev/null)]"; fi
+check "unmarking with prefix M leaves the gap" \
+  "alpha$tab$FIX/a"$'\n'"host$tab$FIX/host"$'\n\n'"gamma$tab$FIX/c" "$(cat "$MARKS")"
+press_M delta
+if until_ok 5 is_mark 3 delta "$FIX/d"; then ok
+else bad "prefix M fills the gap first" "marks: [$(cat "$MARKS" 2>/dev/null)]"; fi
+press_M delta; until_ok 5 not_mark 3
+# What run-shell prints lands over the pane, so the key prints nothing.
+check "prefix M leaves the pane alone" "" "$(T capture-pane -p -t delta | tr -d ' \n')"
+
+# ==========================================================================
+# The picker: the Marks section, the current mark, the digit jump
+# ==========================================================================
+# Marks now: 1 alpha, 2 host, 3 empty, 4 gamma. The picker runs in a window of
+# `host`, which makes host the current session: marked, so it stays in its place.
+CONF="$WORK/config/tmux-sessionizer/tmux-sessionizer.conf"
+mkdir -p "$(dirname "$CONF")"
+start_picker() { # [extra config]  -> sets RUN, RC
+  { printf 'TS_SEARCH_PATHS=(%q)\n' "$FIX/dirs"
+    printf '%s\n' "TS_STORE_COMMAND='~/.local/bin/tmux-sessionizer-store'" "${1:-}"; } > "$CONF"
+  RC="$WORK/rc"; rm -f "$RC"
+  T switch-client -t '=host'
+  RUN="$(T new-window -P -F '#{pane_id}' -t host: -c "$FIX/host" \
+    "export HOME='$HOME' XDG_CONFIG_HOME='$WORK/config' XDG_CACHE_HOME='$WORK/cache' XDG_STATE_HOME='$XDG_STATE_HOME'; \
+     '$SESSIONIZER' 2>/dev/null; echo \$? > '$RC'")"
+  until_ok 15 listed
+}
+listed()   { T capture-pane -p -t "$RUN" 2>/dev/null | grep -q 'dirs/zinc'; }
+finished() { [ -s "$RC" ]; }
+open_still() { sleep 1; ! finished && T capture-pane -p -t "$RUN" >/dev/null 2>&1; }
+leave() { # <key>
+  T send-keys -t "$RUN" "$1"
+  if until_ok 10 finished && [ "$(cat "$RC")" = 0 ]; then ok
+  else bad "$1 leaves the picker cleanly" "exit status: [$(cat "$RC" 2>/dev/null || echo none)]"; fi; }
+quit() { leave Escape; }
+
+# The rows on screen, first to last, joined by |, as fzf draws them after its
+# gutter. fzf lists from the prompt outwards, so a row's place is its distance
+# from the prompt line, whichever way the picker faces.
+rows() {
+  T capture-pane -p -t "$RUN" 2>/dev/null | awk '
+    /^>( |$)/ { prompt = NR }
+    { text[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        t = text[i]
+        if (sub(/^▌ /, "", t) == 0) continue
+        sub(/ *$/, "", t)
+        printf "%d %s\n", (i > prompt ? i - prompt : prompt - i), t
+      }
+    }' | sort -n | cut -d' ' -f2- | paste -sd'|' -
+}
+has_rows() { [ "$(rows)" = "$1" ]; }
+are_rows() { # <test name> <rows>
+  if until_ok 5 has_rows "$2"; then ok; else bad "$1" "rows: [$(rows)]"; fi; }
+query()    { T capture-pane -p -t "$RUN" 2>/dev/null | sed -n 's/^> \{0,1\}//p' | head -1 | sed 's/ *$//'; }
+queried()  { [ "$(query)" = "$1" ]; }
+# One row as tmux would draw it, escapes and all. fzf draws a gutter before every
+# row; the row the cursor is on wears a background there, the others do not.
+row_drawn() { T capture-pane -e -p -t "$RUN" 2>/dev/null | grep -F -- "$1" | head -1; }
+pointed()   { T capture-pane -e -p -t "$RUN" 2>/dev/null | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌ //; s/ *$//'; }
+pointing()  { [ "$(pointed)" = "$1" ]; }
+faint()     { row_drawn "$1" | grep -q $'\033\\[\\(.*;\\)\\{0,1\\}2[;m]'; }
+
+DIRS="$FIX/dirs/zinc"
+for extra in '' "TS_COLOUR_RULES=('name:gamma:green')"; do
+  given="${extra:+, with colour rules}"; given="${given:-, without colour rules}"
+  if start_picker "$extra"; then ok; else bad "the picker draws$given" "pane: [$(T capture-pane -p -t "$RUN")]"; fi
+  are_rows "marks come first, by number, under a header, gaps kept, and are not listed again$given" \
+    "Marks|1 [TMUX] alpha|2 [TMUX] host|3|4 [TMUX] gamma|[TMUX] beta|[TMUX] delta|$DIRS"
+  # Exact (the quote), or the letters could be found scattered along the temp path.
+  T send-keys -t "$RUN" -l "'gamma"
+  are_rows "typing hides the header and the empty numbers$given" "4 [TMUX] gamma"
+  quit
+done
+
+# --- The current session, marked: in its place, dimmed, not choosable ---
+start_picker
+if pointing "Marks" && ! faint "1 [TMUX] alpha" && faint "2 [TMUX] host"; then ok
+else bad "the current marked session is dimmed and the others are not" \
+  "alpha: [$(row_drawn '1 [TMUX] alpha' | cat -v)] host: [$(row_drawn '2 [TMUX] host' | cat -v)]"; fi
+T send-keys -t "$RUN" Enter
+if open_still && on host; then ok; else bad "Enter on the header does nothing" "rc: [$(cat "$RC" 2>/dev/null)] client on: [$(current)]"; fi
+T send-keys -t "$RUN" Up Up
+if until_ok 5 pointing "2 [TMUX] host"; then ok; else bad "the cursor reaches the current mark" "on: [$(pointed)]"; fi
+T send-keys -t "$RUN" Enter
+if open_still && on host; then ok; else bad "Enter on the current mark does nothing" "rc: [$(cat "$RC" 2>/dev/null)] client on: [$(current)]"; fi
+
+# --- Digits: a jump on an empty box, a character once something is typed ---
+T send-keys -t "$RUN" 2
+if open_still && on host && queried ""; then ok
+else bad "the current mark's digit does nothing" "query: [$(query)] client on: [$(current)]"; fi
+T send-keys -t "$RUN" 3
+if until_ok 5 queried 3 && on host; then ok
+else bad "an empty number's digit is typed" "query: [$(query)] client on: [$(current)]"; fi
+T send-keys -t "$RUN" C-u
+T send-keys -t "$RUN" -l a; T send-keys -t "$RUN" 4
+if until_ok 5 queried a4 && sleep 0.5 && on host; then ok
+else bad "with a query typed, a digit is inserted and nothing jumps" "query: [$(query)] client on: [$(current)]"; fi
+T send-keys -t "$RUN" C-u
+until_ok 5 queried ""
+leave 4
+if until_ok 10 on gamma; then ok; else bad "a digit on an empty box switches the client to that mark" "client on: [$(current)]"; fi
+
+# --- Enter on a mark is a jump like any other ---
+start_picker
+T send-keys -t "$RUN" Up
+until_ok 5 pointing "1 [TMUX] alpha"
+leave Enter
+if until_ok 10 on alpha; then ok; else bad "Enter on a mark switches to it" "client on: [$(current)]"; fi
+
+# --- No marks: no header, no empty section, and digits are typed ---
+rm -f "$MARKS"
+start_picker
+are_rows "with no marks there is no header" \
+  "[TMUX] alpha|[TMUX] beta|[TMUX] gamma|[TMUX] delta|$DIRS"
+T send-keys -t "$RUN" 1
+if until_ok 5 queried 1; then ok; else bad "with no marks a digit is typed" "query: [$(query)]"; fi
+quit
+
+check "nothing was written in the repo" "$repo_before" \
+  "$(git -C "$REPO" status --porcelain --untracked-files=all 2>/dev/null)"
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
