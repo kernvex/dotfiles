@@ -204,7 +204,6 @@ class Watcher:
         for pane in list(self.panes):
             if pane not in conversations:
                 self.drop(pane)
-        self.groups.refresh()
         for pane, info in conversations.items():
             path, base = info.transcript, info.base
             followed = self.panes.get(pane)
@@ -221,7 +220,12 @@ class Watcher:
                 old, followed.colour = followed.colour, colour
                 self.stamp_colour(pane, colour)
                 colour_changed(pane, old, colour)
-            self.push_colour(pane, info, followed)
+        # Pushed only once every transcript is read and every change acted on,
+        # and the groups read after that: whatever colour_changed made of a
+        # change (a group recoloured from a conversation) is what is pushed.
+        self.groups.refresh()
+        for pane, info in conversations.items():
+            self.push_colour(pane, info, self.panes[pane])
         self.children = [c for c in self.children if c.poll() is None]
 
     def push_colour(self, pane, info, followed):
