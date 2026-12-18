@@ -341,5 +341,179 @@ closes "Escape after renaming closes the chooser"
 check "refused and abandoned renames change nothing" "$before" "$(cat "$GROUPS_FILE")"
 check "the chooser never touched the session" "gamma" "$(current)"
 
+# ==========================================================================
+# The picker: group sections, tags, dead members
+# ==========================================================================
+CONF="$WORK/config/tmux-sessionizer/tmux-sessionizer.conf"
+mkdir -p "$(dirname "$CONF")"
+start_picker() { # [extra config]  -> sets RUN, RC
+  { printf 'TS_SEARCH_PATHS=(%q)\n' "$FIX/dirs"
+    printf '%s\n' "TS_STORE_COMMAND='~/.local/bin/tmux-sessionizer-store'" "${1:-}"; } > "$CONF"
+  RC="$WORK/rc"; rm -f "$RC"
+  T switch-client -t '=host'; until_ok 5 on host
+  RUN="$(T new-window -P -F '#{pane_id}' -t host: -c "$FIX/host" \
+    "export HOME='$HOME' XDG_CONFIG_HOME='$WORK/config' XDG_CACHE_HOME='$WORK/cache' XDG_STATE_HOME='$XDG_STATE_HOME'; \
+     '$SESSIONIZER' 2>/dev/null; echo \$? > '$RC'")"
+  until_ok 15 listed
+}
+listed()   { T capture-pane -p -t "$RUN" 2>/dev/null | grep -q 'dirs/zinc'; }
+# Every row up to the preview's box (its top corner, its side, its bottom corner),
+# and the escapes that colour the box: only the list is read.
+list_half() { perl -CSD -pe 's/(?:\e\[[0-9;:]*m)*[\x{256D}\x{2502}\x{2570}].*//'; }
+finished() { [ -s "$RC" ]; }
+open_still() { sleep 1; ! finished && T capture-pane -p -t "$RUN" >/dev/null 2>&1; }
+leave() { # <key>
+  T send-keys -t "$RUN" "$1"
+  if until_ok 10 finished && [ "$(cat "$RC")" = 0 ]; then ok
+  else bad "$1 leaves the picker cleanly" "exit status: [$(cat "$RC" 2>/dev/null || echo none)]"; fi; }
+quit() { leave Escape; }
+
+# The rows on screen, first to last, joined by |, as fzf draws them after its
+# gutter; a row's place is its distance from the prompt line.
+rows() {
+  T capture-pane -p -t "$RUN" 2>/dev/null | list_half | awk '
+    /^>( |$)/ { prompt = NR }
+    { text[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        t = text[i]
+        if (sub(/^▌ /, "", t) == 0) continue
+        sub(/ *$/, "", t)
+        printf "%d %s\n", (i > prompt ? i - prompt : prompt - i), t
+      }
+    }' | sort -n | cut -d' ' -f2- | paste -sd'|' -
+}
+has_rows() { [ "$(rows)" = "$1" ]; }
+are_rows() { # <test name> <rows>
+  if until_ok 5 has_rows "$2"; then ok; else bad "$1" "rows: [$(rows)]"; fi; }
+# Under a query fzf ranks the rows, and the rank among equals is its business:
+# the set is the behaviour.
+row_set()      { rows | tr '|' '\n' | LC_ALL=C sort | paste -sd'|' -; }
+has_row_set()  { [ "$(row_set)" = "$(printf '%s' "$1" | tr '|' '\n' | LC_ALL=C sort | paste -sd'|' -)" ]; }
+are_row_set()  { # <test name> <rows, any order>
+  if until_ok 5 has_row_set "$2"; then ok; else bad "$1" "rows: [$(rows)]"; fi; }
+query()    { T capture-pane -p -t "$RUN" 2>/dev/null | list_half | sed -n 's/^> \{0,1\}//p' | head -1 | sed 's/ *$//'; }
+queried()  { [ "$(query)" = "$1" ]; }
+row_drawn() { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -F -- "$1" | head -1; }
+pointed()   { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌ //; s/ *$//'; }
+pointing()  { [ "$(pointed)" = "$1" ]; }
+# Up, a row at a time, until the cursor is on <row>: in fzf's default layout the
+# list runs up from the prompt.
+point_at() { # <row>
+  local n
+  for n in $(seq 1 30); do pointing "$1" && return 0; T send-keys -t "$RUN" Up; sleep 0.1; done
+  pointing "$1"
+}
+# What a row is dressed in: its escapes alone, in order. Compared, never spelled.
+dress()     { row_drawn "$1" | grep -o $'\033\\[[0-9;]*m' | tr -d '\n' | cat -v; }
+sessions()  { T list-sessions -F '#{session_name} #{session_path}' | sort; }
+
+W="$HOME/work"
+mkdir -p "$W/kept" "$W/zed" "$W/clash" "$W/elsewhere"
+live eps "$FIX/e"
+live clash "$W/elsewhere"
+DIRS="$FIX/dirs/zinc"
+
+# web: two live, one whose directory is gone, one whose name is a session
+#   elsewhere; ghost: a header with no one under it; ops: one whose session is
+#   gone, one marked and live, one marked and gone; solo: the current session
+#   alone. Marks: beta and zed.
+cat > "$GROUPS_FILE" <<EOF
+[web]
+gamma	$FIX/c
+alpha	$FIX/a
+gone	$W/gone
+clash	$W/clash
+
+[ghost]
+
+[ops]
+kept	$W/kept
+beta	$FIX/b
+zed	$W/zed
+
+[solo]
+host	$FIX/host
+EOF
+printf 'beta\t%s\nzed\t%s\n' "$FIX/b" "$W/zed" > "$MARKS"
+groups_before="$(cat "$GROUPS_FILE")"
+ALL="Marks|1 ops [TMUX] beta|2 ops zed|web|web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash|ops|ops kept|[TMUX] delta|[TMUX] eps|[TMUX] clash|$DIRS"
+
+for extra in '' "TS_COLOUR_RULES=('name:gamma:green')"; do
+  given="${extra:+, with colour rules}"; given="${given:-, without colour rules}"
+  if start_picker "$extra"; then ok; else bad "the picker draws$given" "pane: [$(T capture-pane -p -t "$RUN")]"; fi
+  are_rows "marks, then each group under its header in creation order, members in join order, then the rest$given" "$ALL"
+  # Exact (the quote), or the letters could be found scattered along the temp path.
+  T send-keys -t "$RUN" -l "'web"
+  are_row_set "typing a group's name lists its members, without the headers$given" \
+    "web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash"
+  T send-keys -t "$RUN" C-u
+  until_ok 5 queried ""
+  T send-keys -t "$RUN" -l "'ops"
+  are_row_set "a marked member is found by its group's name, under its mark$given" "1 ops [TMUX] beta|2 ops zed|ops kept"
+  quit
+done
+
+# --- The live refresh rebuilds the sections, and follows a change to them ---
+start_picker
+sleep 2.5
+are_rows "the sections outlive the picker's refresh" "$ALL"
+S groups join web delta "$FIX/d" >/dev/null
+are_rows "a session that joins a group while the picker is open moves under its header" \
+  "Marks|1 ops [TMUX] beta|2 ops zed|web|web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash|web [TMUX] delta|ops|ops kept|[TMUX] eps|[TMUX] clash|$DIRS"
+S groups leave delta "$FIX/d" >/dev/null
+are_rows "and back out when it leaves" "$ALL"
+quit
+
+# --- Drawn: a dead member apart from a live one; groups alone still draw ---
+mv "$MARKS" "$WORK/marks.saved"
+start_picker
+are_rows "with no marks, the groups come first" \
+  "web|web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash|ops|ops kept|ops [TMUX] beta|ops zed|[TMUX] delta|[TMUX] eps|[TMUX] clash|$DIRS"
+if [ "$(dress 'web gone (missing)')" != "$(dress 'web [TMUX] gamma')" ]; then ok
+else bad "a dead member is drawn apart from a live one" "gone: [$(dress 'web gone (missing)')] gamma: [$(dress 'web [TMUX] gamma')]"; fi
+if [ "$(dress 'ops kept')" = "$(dress 'web gone (missing)')" ]; then ok
+else bad "every dead member is drawn alike" "kept: [$(dress 'ops kept')] gone: [$(dress 'web gone (missing)')]"; fi
+if [ "$(dress 'web [TMUX] alpha')" = "$(dress 'web [TMUX] gamma')" ]; then ok
+else bad "live members are drawn alike" "alpha: [$(dress 'web [TMUX] alpha')] gamma: [$(dress 'web [TMUX] gamma')]"; fi
+quit
+mv "$WORK/marks.saved" "$MARKS"
+
+# --- Enter on a dead member: reopened, or refused with the reason ---
+unchanged() { # <test name>
+  if open_still && on host && [ "$(sessions)" = "$before" ] && [ "$(cat "$GROUPS_FILE")" = "$groups_before" ]; then ok
+  else bad "$1" "rc: [$(cat "$RC" 2>/dev/null)] on: [$(current)] groups: [$(cat "$GROUPS_FILE")]"; fi; }
+start_picker
+before="$(sessions)" groups_before="$(cat "$GROUPS_FILE")"
+point_at "web gone (missing)"
+wipe; T send-keys -t "$RUN" Enter
+said "Enter on a member whose directory is gone says so" '~/work/gone no longer exists'
+unchanged "a member whose directory is gone is kept, and nothing is opened"
+point_at "web clash"
+wipe; T send-keys -t "$RUN" Enter
+said "Enter on a member whose name is taken elsewhere says where each is" \
+  'clash is already a session in ~/work/elsewhere, not ~/work/clash'
+unchanged "a clash opens nothing"
+if point_at "ops kept"; then ok; else bad "the cursor reaches a dead member" "on: [$(pointed)]"; fi
+leave Enter
+if until_ok 10 on kept; then ok; else bad "Enter on a member whose session is gone goes there" "client on: [$(current)]"; fi
+check "the member is reopened under its name, in its directory" "kept $W/kept" \
+  "$(T list-sessions -F '#{session_name} #{session_path}' | grep '^kept ')"
+
+start_picker
+are_rows "a reopened member is listed live, in its place in its group" \
+  "Marks|1 ops [TMUX] beta|2 ops zed|web|web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash|ops|ops [TMUX] kept|[TMUX] delta|[TMUX] eps|[TMUX] clash|$DIRS"
+quit
+
+# --- A group whose last member leaves is gone from the picker too ---
+S groups leave kept "$W/kept" >/dev/null
+start_picker
+are_rows "a group with no one left to list has no header" \
+  "Marks|1 ops [TMUX] beta|2 ops zed|web|web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash|[TMUX] delta|[TMUX] eps|[TMUX] clash|[TMUX] kept|$DIRS"
+quit
+
+check "nothing was written in the repo" "$repo_before" \
+  "$(git -C "$REPO" status --porcelain --untracked-files=all 2>/dev/null)"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
