@@ -29,7 +29,7 @@ for any Claude window and purple for everything else, whatever the conversation 
 The picker grows a **preview** beside the list, as Telescope has in Neovim. For a live
 session it shows that session's windows by index and handle, the panes of any split
 window beneath it, and the **conversation state** of each. For a walked directory it
-shows the repo's branch and status, or the folder's contents.
+shows the repo's branch and status (for a folder inside a repo, its status within that folder), or the folder's contents.
 
 Every session row carries the **most urgent state** among its panes as a glyph, so the
 session that needs me is visible without moving the cursor. The list and preview refresh
@@ -63,8 +63,8 @@ the same day.
 2. As a tmux user, I want the preview to list a live session's windows by index and handle, so that I can see what prefix+1, prefix+2 and prefix+3 will take me to.
 3. As a tmux user, I want a split window's panes listed beneath it in the preview, so that a window running two things does not hide one of them.
 4. As a tmux user, I want unsplit windows shown without a pane list, so that the common case stays one line per window.
-5. As a tmux user, I want the preview of a walked directory that is a repo to show its branch and a short status, so that I know what state a project is in before I open a session on it.
-6. As a tmux user, I want the preview of a walked directory that is not a repo to list its contents, so that the panel is never empty.
+5. As a tmux user, I want the preview of a walked directory in a repo, its top or any folder inside it, to show the repo's branch and a short status (scoped to that folder), so that I know what state a project is in before I open a session on it.
+6. As a tmux user, I want the preview of a walked directory in no repo to list its contents, so that the panel is never empty.
 7. As a tmux user, I want the popup larger (90% by 80%), with the preview on the right at 45%, so that the preview has room without crowding the list.
 8. As a tmux user, I want the preview to move below the list when the terminal is narrow, so that neither half becomes unreadable.
 
@@ -214,7 +214,9 @@ the same day.
   2. then each group, in group-creation order, members in join order;
   3. then ungrouped live sessions, by session creation time;
   4. then walked directories as today.
-- Section headers are inert rows, present only while the query is empty and removed by a reload when the query changes. Every grouped row carries its group name as a searchable tag field. A marked session appears only under Marks.
+- Section headers are inert rows. They hold nothing searchable, so any query matches none of them and they vanish as soon as something is typed, with no reload; they are back when the query is emptied. Every grouped row carries its group name as a searchable tag field. A marked session appears only under Marks.
+- The cursor starts on the first choosable row (one Enter acts on), never on a header, an empty number or the dimmed current mark, so Ctrl-f then Enter goes somewhere as it did before there were sections. It is moved there once, as the rows arrive; a live refresh keeps it where it is.
+- ctrl-y copies the row's directory: a session's, a walked directory, or the directory a dead mark or member names. On an inert row it does nothing and the picker stays open, as Enter does.
 - The current session is excluded from the list as today, except when it holds a mark: then it stays in its numbered place, dimmed, and Enter on it does nothing.
 - **Digit jump:** on a digit keypress, if the query is empty, jump to that mark, otherwise insert the digit. Done with fzf's transform action, so there is no mode. Option+digit is deliberately not used, because Karabiner maps Option+0–9 to window slots and the key never reaches the terminal.
 - **Live refresh:** a background loop reloads the list (keeping the cursor on the same item) and refreshes the preview about once a second while the picker is open, and stops when it closes.
@@ -230,14 +232,17 @@ the same day.
   - no live session with that name, and the directory exists → recreate the session at that directory under that name, then switch;
   - a live session with that name in a different directory → refuse, naming both directories;
   - the directory is missing → flagged in the list, and Enter refuses.
+  - When the name is taken elsewhere and the directory is also missing, the clash is the reason given: it names both directories, and it would still stand if the directory came back.
 - `prefix M` toggles the current session at the lowest free number 1–9. Unmarking leaves the gap.
 - `prefix G` opens a small fzf of existing groups plus free text, with a "(no group)" entry and a rename action. Joining a group removes the session from any other. A group left with no members is deleted.
 - **Renames:** a tmux session-renamed hook rewrites every mark and member holding the old name for that directory.
 
 ### Handle sync, both ways (ADR 0017)
 
-- tmux → Claude is unchanged: `prefix ,` and the naming harness push `/rename` and verify via the pane title.
+- tmux → Claude is unchanged: `prefix ,` and the naming harness push `/rename` and verify via the pane title. These pushes are not gated on an empty prompt as the watcher's are: they run once, from a hook, with no later poll to retry from, and a seat without the state hooks would lose `prefix ,` altogether. A window renamed while a draft sits in Claude's input box has the `/rename` typed after the draft.
 - Claude → tmux is new. The watcher reads the newest `custom-title` entry in the conversation's transcript. When it differs from the window name, it renames the window through the same collision resolver (`-2`, `-3`, …). If the resolved name differs from what was typed, the resolved name is pushed back into Claude so both ends match.
+- A window has one handle: its lowest-index Claude pane's, the pane `prefix ,` pushes into. A `/rename` typed in another Claude pane split beside it is ignored by design: that conversation keeps its own name, and the window's is left alone.
+- What the transcript holds when its conversation starts (new, resumed or cleared; its size is stamped at SessionStart) is a baseline: read and stamped, never acted on. Only entries written after it are renames. At start the tmux end wins: a resumed conversation's old `custom-title` does not rename a window named since, and a deliberately named window is pushed into Claude by the naming harness instead.
 - The transcript path comes from the hook input and is stamped on the pane at SessionStart.
 - Changes appear within about two seconds whether or not the picker is open.
 - A `/rename` never touches the session name.
