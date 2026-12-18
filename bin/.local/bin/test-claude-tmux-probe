@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Tests for the drift probe's trigger and reporting (claude-tmux-probe).
+#
+#   ./test-claude-tmux-probe     exit 0 = pass
+#
+# Seam 3 of the side-panel spec, and only that: a fake Claude Code version and
+# a fake probe outcome. The live check against the real Claude is run by hand
+# at sign-off (`claude-tmux-probe`), never here: it would start a real Claude.
+#
+#   - The version is faked the way the hook sees it: CLAUDE_CODE_EXECPATH, the
+#     running binary, which the native install names after its version.
+#   - The outcome is faked by CLAUDE_TMUX_PROBE_CHECK, a command run in place
+#     of the live check. It gets the binary to probe; exit 0 is a pass, any
+#     other exit is drift, named by its last line of output.
+#   - Everything enters through the production entry point: SessionStart hook
+#     JSON on claude-tmux-track's stdin, inside a scratch tmux server.
+#   - The tmux message is read off a scratch server that has a real client
+#     attached (through `script`): with no client, display-message shows
+#     nothing to anyone, and show-messages would only list the command.
+#
+# EXIT STATUS IS ASSERTED, not just output (test-tmux-open-url's lesson).
+set -uo pipefail
+
+HERE="$(cd -P "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+SOCK="claude-tmux-probe-test-$$-$RANDOM"
+PASS=0; FAIL=0
+
+unset TMUX TMUX_PANE CLAUDE_TMUX_PROBE CLAUDE_CODE_EXECPATH CLAUDE_CONFIG_DIR
+
+T() { command tmux -L "$SOCK" "$@"; }
+ok()   { PASS=$((PASS + 1)); }
+fail() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n' "$1"; }
+assert_eq() { # <desc> <want> <got>
+  if [ "$2" = "$3" ]; then ok; else
+    fail "$1"; printf '        want: %s\n        got:  %s\n' "$2" "$3"
+  fi
+}
+until_ok() { local d=$(( $(date +%s) + $1 )); shift
+  while [ "$(date +%s)" -lt "$d" ]; do "$@" && return 0; sleep 0.1; done; return 1; }
+
+SCRATCH="$(cd -P "$(mktemp -d /tmp/claude-tmux-probe-test.XXXXXX)" && pwd)"
+STATE="$SCRATCH/state/claude-tmux"
+RUNS="$SCRATCH/runs"           # one line per run of the fake check
+mkdir -p "$SCRATCH/.local/bin" "$SCRATCH/versions" "$SCRATCH/shim"
+for s in claude-tmux-track claude-tmux-probe claude-tmux-watch claude-tmux-name; do
+  ln -sf "$HERE/$s" "$SCRATCH/.local/bin/$s"
+done
+
+# The fake outcome. FAKE_SLEEP holds it open (to test detaching and the
+# once-only claim); FAKE_DRIFT, when set, is the assertion it reports.
+cat > "$SCRATCH/fake-check" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$1" >> "$FAKE_RUNS"
+ps -o pgid= -p $$ | tr -d ' ' > "$FAKE_RUNS.pgid"
+sleep "${FAKE_SLEEP:-0}"
+if [ -n "${FAKE_DRIFT:-}" ]; then
+  echo "checking..."
+  echo "$FAKE_DRIFT"
+  exit 1
+fi
+echo pass
+EOF
+chmod +x "$SCRATCH/fake-check"
+
+cleanup() {
+  T kill-server 2>/dev/null
+  [ -n "${SOCKPATH:-}" ] && rm -f "$SOCKPATH"   # tmux leaves it behind
+  [ -n "${CLIENT_PID:-}" ] && kill "$CLIENT_PID" 2>/dev/null
+  rm -rf "$SCRATCH"
+}
+trap cleanup EXIT
+
+T -f /dev/null new-session -d -s main -x 160 -y 30 'sleep 600' \
+  || { echo "cannot start scratch server"; exit 1; }
+script -q /dev/null tmux -L "$SOCK" attach -t main >/dev/null 2>&1 &
+CLIENT_PID=$!
+disown "$CLIENT_PID"   # killed by cleanup; no job report
+have_client() { [ -n "$(T list-clients -F '#{client_name}' 2>/dev/null)" ]; }
+until_ok 10 have_client || { echo "no client attached to the scratch server"; exit 1; }
+SOCKPATH="$(T display -p '#{socket_path}')"
+PANE="$(T display -p -t main '#{pane_id}')"
+
+runs() { [ -f "$RUNS" ] && wc -l < "$RUNS" | tr -d ' ' || echo 0; }
+runs_are() { [ "$(runs)" = "$1" ]; }
+messages() { T show-messages | grep ' message: ' || true; }
+
+# A SessionStart as Claude <version> sends it, through the real hook.
+# Prints the hook's stdout; its exit status is the hook's.
+session_start() { # <version> [extra env...]
+  local v="$1"; shift
+  printf '{"session_id":"%s","cwd":"%s","transcript_path":"","hook_event_name":"SessionStart","source":"startup"}\n' \
+    "00000000-0000-4000-8000-000000000001" "$SCRATCH" |
+  env HOME="$SCRATCH" XDG_STATE_HOME="$SCRATCH/state" \
+      TMUX="$SOCKPATH,1,0" TMUX_PANE="$PANE" \
+      CLAUDE_CODE_EXECPATH="$SCRATCH/versions/$v" \
+      CLAUDE_TMUX_PROBE_CHECK="$SCRATCH/fake-check" FAKE_RUNS="$RUNS" \
+      "$@" "$HERE/claude-tmux-track"
+}
+
+# The probe by hand: `claude` on PATH is a link to a binary named <version>.
+by_hand() { # <version> [extra env...]
+  local v="$1"; shift
+  printf '#!/bin/sh\necho "%s (Claude Code)"\n' "$v" > "$SCRATCH/versions/$v"
+  chmod +x "$SCRATCH/versions/$v"
+  ln -sf "$SCRATCH/versions/$v" "$SCRATCH/shim/claude"
+  env HOME="$SCRATCH" XDG_STATE_HOME="$SCRATCH/state" PATH="$SCRATCH/shim:$PATH" \
+      CLAUDE_TMUX_PROBE_CHECK="$SCRATCH/fake-check" FAKE_RUNS="$RUNS" \
+      "$@" "$HERE/claude-tmux-probe"
+}
+
+t_hook_silent_and_detached() {
+  local out code t0 t1
+  t0="$(date +%s)"
+  out="$(session_start 9.1.0 FAKE_SLEEP=4)"; code=$?
+  t1="$(date +%s)"
+  assert_eq "hook exits 0 while the probe runs" 0 "$code"
+  assert_eq "hook prints nothing while the probe runs" "" "$out"
+  [ $((t1 - t0)) -lt 3 ] && ok || fail "hook returned before the probe finished (took $((t1 - t0))s)"
+  until_ok 5 runs_are 1 && ok || fail "the probe ran for a new version"
+  assert_eq "the probe was given the running binary" "$SCRATCH/versions/9.1.0" \
+    "$(tail -1 "$RUNS" 2>/dev/null)"
+  # Out of the hook's process group (its own session), so nothing that
+  # signals the hook's group when Claude ends takes the probe with it.
+  local mine; mine="$(ps -o pgid= -p $$ | tr -d ' ')"
+  [ -s "$RUNS.pgid" ] && [ "$(cat "$RUNS.pgid")" != "$mine" ] \
+    && ok || fail "the probe runs outside the hook's process group"
+}
+
+t_pass_recorded_once_per_version() {
+  until_ok 10 grep -qx 9.1.0 "$STATE/probe-verified" 2>/dev/null \
+    && ok || fail "a pass records the version as verified"
+  session_start 9.1.0 >/dev/null
+  sleep 1.5
+  assert_eq "a verified version is not probed again" 1 "$(runs)"
+  assert_eq "a pass shows no tmux message" "" "$(messages)"
+  session_start 9.2.0 >/dev/null
+  until_ok 5 runs_are 2 && ok || fail "a newer version is probed"
+  until_ok 10 grep -qx 9.2.0 "$STATE/probe-verified" 2>/dev/null \
+    && ok || fail "the newer version is recorded"
+  # An older Claude still running fires SessionStart too (on /clear, say):
+  # two installed versions must not re-probe each other by turns.
+  session_start 9.1.0 >/dev/null
+  sleep 1.5
+  assert_eq "an older verified version is not probed again" 2 "$(runs)"
+}
+
+t_failure_reported() {
+  local drift="agent-color: /color cyan wrote no agent-color line"
+  session_start 9.3.0 "FAKE_DRIFT=$drift" >/dev/null
+  until_ok 5 runs_are 3 && ok || fail "a new version is probed"
+  until_ok 10 grep -q "9.3.0.*$drift" "$STATE/probe.log" 2>/dev/null \
+    && ok || fail "a failure writes the version and the drifted assertion to the log"
+  has_message() { messages | grep -q "9.3.0.*$drift"; }
+  until_ok 10 has_message && ok || fail "a failure shows a tmux message naming the drift"
+  grep -qx 9.3.0 "$STATE/probe-verified" 2>/dev/null \
+    && fail "a failure does not record the version as verified" || ok
+  session_start 9.3.0 "FAKE_DRIFT=$drift" >/dev/null
+  sleep 1.5
+  assert_eq "a drifted version is not probed again at every start" 3 "$(runs)"
+  assert_eq "nor reported again" 1 "$(messages | grep -c "9.3.0")"
+}
+
+t_concurrent_starts_probe_once() {
+  local a b c
+  session_start 9.4.0 FAKE_SLEEP=2 >/dev/null & a=$!
+  session_start 9.4.0 FAKE_SLEEP=2 >/dev/null & b=$!
+  session_start 9.4.0 FAKE_SLEEP=2 >/dev/null & c=$!
+  wait "$a" "$b" "$c"      # not a bare wait: the attached client is a job too
+  until_ok 10 grep -qx 9.4.0 "$STATE/probe-verified" 2>/dev/null \
+    && ok || fail "the version is recorded after concurrent starts"
+  assert_eq "three starts at once probe once" 4 "$(runs)"
+}
+
+t_probe_claude_never_triggers() {
+  session_start 9.5.0 CLAUDE_TMUX_PROBE=1 >/dev/null
+  sleep 1.5
+  assert_eq "a Claude started by the probe does not start another probe" 4 "$(runs)"
+}
+
+t_by_hand() {
+  local out code
+  out="$(by_hand 9.4.0)"; code=$?
+  assert_eq "by hand: a pass exits 0" 0 "$code"
+  assert_eq "by hand: runs even when the version is already verified" 5 "$(runs)"
+  assert_eq "by hand: probes the claude on PATH" "$SCRATCH/versions/9.4.0" "$(tail -1 "$RUNS")"
+  case "$out" in *9.4.0*pass*|*pass*9.4.0*) ok;; *) fail "by hand: says the version passed (got: $out)";; esac
+
+  out="$(by_hand 9.6.0 FAKE_DRIFT="pane title: no /rename in the title")"; code=$?
+  assert_eq "by hand: drift exits 1" 1 "$code"
+  case "$out" in *"pane title: no /rename in the title"*) ok;;
+    *) fail "by hand: prints the drifted assertion (got: $out)";; esac
+  grep -q "9.6.0.*pane title: no /rename in the title" "$STATE/probe.log" \
+    && ok || fail "by hand: drift is logged"
+  grep -qx 9.6.0 "$STATE/probe-verified" 2>/dev/null \
+    && fail "by hand: drift does not record the version" || ok
+
+  out="$(by_hand 9.6.0)"; code=$?
+  assert_eq "by hand: re-check after a fix passes" 0 "$code"
+  grep -qx 9.6.0 "$STATE/probe-verified" 2>/dev/null \
+    && ok || fail "by hand: the fixed version is recorded"
+}
+
+t_hook_silent_and_detached
+t_pass_recorded_once_per_version
+t_failure_reported
+t_concurrent_starts_probe_once
+t_probe_claude_never_triggers
+t_by_hand
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
