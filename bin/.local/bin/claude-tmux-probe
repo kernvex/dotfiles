@@ -15,15 +15,15 @@ decision rests on, against the real Claude, on an isolated tmux server:
      --input`, the reader the watcher's pushes wait on: read wrong, a push
      would never be typed, or would be typed over a draft), and again under
      the coloured bar after `/color cyan`; `/color cyan`, `/color default`,
-     `/rename <probe name>` typed in;
+     `/rename <probe name>`, `/color cyan` typed in;
   4. after each, the transcript's newest agent-color / custom-title (read by
      `claude-tmux-watch --read`, the reader the sync itself uses) and, after
      the rename, the pane title;
   5. `/exit`, `claude --resume`, and the name and colour checked again: the
      pane title carries the name back, the transcript is still the one file
-     and still reads the name and `default`. ("The colour survived" is the
-     reset surviving, since the spec's order ends on `/color default`;
-     nothing is re-appended on resume, so the transcript is what carries it.)
+     and still reads the name and cyan. A real colour is what must survive
+     resume, not a reset, which a lost colour would look like too; nothing
+     is re-appended on resume, so the transcript is what carries it.
   6. the server killed, the directory removed, and the conversation's files
      under the projects directory removed, so nothing is left in /resume.
 
@@ -487,13 +487,16 @@ class LiveCheck:
         self.expect_read(self.name, None, "custom-title: /rename left no custom-title %s" % self.name)
         self.expect(10, self.title_ends_with_name,
                     "pane title: does not show the /rename name %s" % self.name)
+        self.ready("after /rename")
+        self.type("/color cyan")
+        self.expect_read(self.name, "cyan", "agent-color: /color cyan after /rename left no cyan")
         self.exit("before resume")
 
         self.tmux("kill-pane", "-t", self.pane)
         self.launch("--resume", self.sid, *sources)
         self.expect(15, self.title_ends_with_name,
                     "resume: pane title does not show the name %s" % self.name)
-        self.expect_read(self.name, "default", "resume: transcript lost the name or colour")
+        self.expect_read(self.name, "cyan", "resume: transcript lost the name or colour")
         others = [f for f in os.listdir(self.project)
                   if f.endswith(".jsonl") and f != self.sid + ".jsonl"]
         if others:

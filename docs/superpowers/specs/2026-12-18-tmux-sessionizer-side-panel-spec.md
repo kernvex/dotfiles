@@ -271,9 +271,9 @@ the same day.
 - **Steps:**
   1. create a temporary directory and an isolated tmux server (own socket, no config);
   2. start Claude there;
-  3. push `/color cyan`, then `/color default`, then `/rename <probe-name>`;
+  3. push `/color cyan`, then `/color default`, then `/rename <probe-name>`, then `/color cyan` again;
   4. assert the transcript's `agent-color` and `custom-title` entries and the pane title;
-  5. `/exit`, resume, and assert the colour survived;
+  5. `/exit`, resume, and assert the name and the colour (cyan, a real colour: a reset would look the same as a colour lost) survived;
   6. kill the server and remove the temporary directory and the probe's transcript project directory.
 - A pass records the version. A failure writes the drifted assertion to a log and shows a tmux message on the live server naming it.
 - It is runnable by hand. No model calls are made: `/color`, `/rename` and `/exit` are local commands.
