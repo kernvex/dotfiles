@@ -303,6 +303,53 @@ T send-keys -t "$RUN" 1
 if until_ok 5 queried 1; then ok; else bad "with no marks a digit is typed" "query: [$(query)]"; fi
 quit
 
+# ==========================================================================
+# Resolving an entry: where a mark leads once its session is gone
+# ==========================================================================
+# Through the store's own command, as the picker calls it: from inside the scratch
+# server. Never bare: with TMUX unset, tmux would answer from the live server, and
+# a revival would open a session there.
+R() { TMUX="$(T display -p '#{socket_path}'),0,0" "$STORE" "$@"; }
+sessions() { T list-sessions -F '#{session_name} #{session_path}' | sort; }
+# Under the scratch home, so a message can say ~/work/… and stay short enough for
+# the status line it is shown on.
+W="$HOME/work"
+mkdir -p "$W/kept" "$W/elsewhere" "$W/clash"
+
+before="$(sessions)"
+out="$(R resolve alpha "$FIX/a" 2>"$WORK/err")"; rc=$?
+check "a live entry resolves to its session" "alpha" "$out"
+check "resolving a live entry exits 0" 0 "$rc"
+check "resolving a live entry opens nothing" "$before" "$(sessions)"
+check "a live entry is found with a trailing / on its directory" "alpha" "$(R resolve alpha "$FIX/a/" 2>/dev/null)"
+
+out="$(R resolve kept "$W/kept" 2>"$WORK/err")"; rc=$?
+check "an entry whose session is gone resolves to its name" "kept" "$out"
+check "reviving an entry exits 0" 0 "$rc"
+check "the session is reopened under its name, in its directory" "kept $W/kept" \
+  "$(T list-sessions -F '#{session_name} #{session_path}' | grep '^kept ')"
+check "a second resolve finds it live" "kept" "$(R resolve kept "$W/kept" 2>/dev/null)"
+check "and opens nothing more" 1 "$(T list-sessions -F '#S' | grep -c '^kept$')"
+T kill-session -t '=kept'
+
+T new-session -d -s clash -c "$W/elsewhere" "sleep 900"
+before="$(sessions)"
+out="$(R resolve clash "$W/clash" 2>"$WORK/err")"; rc=$?
+check "a name held by a session in another directory is refused" 1 "$rc"
+check "a refusal resolves to nothing" "" "$out"
+check "a clash names the directory the name is held in" 1 "$(grep -c '~/work/elsewhere' "$WORK/err")"
+check "a clash names the entry's own directory" 1 "$(grep -c '~/work/clash' "$WORK/err")"
+check "a clash opens nothing" "$before" "$(sessions)"
+
+out="$(R resolve gone "$W/gone" 2>"$WORK/err")"; rc=$?
+check "an entry whose directory is gone is refused, apart from a clash" 3 "$rc"
+check "a missing directory resolves to nothing" "" "$out"
+check "a missing directory is named" 1 "$(grep -c '~/work/gone' "$WORK/err")"
+check "a missing directory opens nothing" "$before" "$(sessions)"
+
+R resolve "" "$W/kept" >/dev/null 2>&1; check "an entry needs a name" 2 "$?"
+R resolve kept >/dev/null 2>&1; check "an entry needs a directory" 2 "$?"
+
 check "nothing was written in the repo" "$repo_before" \
   "$(git -C "$REPO" status --porcelain --untracked-files=all 2>/dev/null)"
 

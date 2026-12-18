@@ -11,6 +11,12 @@
 #                                                   "unmarked N"; exit 1 when 1-9 are all taken
 #   tmux-sessionizer-store marks toggle-pane <pane> the same for the session the pane is in,
 #                                                   reported through tmux; what `prefix M` runs
+#   tmux-sessionizer-store resolve <name> <dir>     the live session an entry (a mark, a group
+#                                                   member) leads to, reopened if it is gone;
+#                                                   prints its name; on refusal prints nothing
+#                                                   and says why on stderr: exit 1 when the
+#                                                   name is a session in another directory,
+#                                                   3 when the directory no longer exists
 #
 # THE FILE: ${XDG_STATE_HOME:-~/.local/state}/tmux-sessionizer/marks. Line N is mark
 # N, as `<session name><TAB><directory>`; an empty line is an empty number. A mark is
@@ -33,7 +39,7 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-sessionizer"
 MARKS_FILE="$STATE_DIR/marks"
 MAX_MARKS=9
 
-usage() { sed -n '4,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '4,19p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # Sets $lines to the file, one element per line, nothing for a file not yet made.
 read_lines() {
@@ -119,6 +125,53 @@ toggle() { # <name> <dir>
   verdict="marked $free"
 }
 
+# Home as ~, so that a message naming two directories fits on a status line.
+tidy() { # <dir>
+  case "$1" in
+  "$HOME") printf '~' ;;
+  "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
+  *) printf '%s' "$1" ;;
+  esac
+}
+
+# Sets $session to the live session an entry leads to, or fails with $reason set:
+#   that name in that directory, live      -> that session
+#   that name live in another directory    -> refused (1): a mark never lands on the
+#                                             wrong session, and two cannot share a name
+#   no such session, the directory is gone -> refused (3): the entry is kept, for
+#                                             whoever kept it to drop
+#   no such session, the directory is there -> reopened there under that name
+# The live sessions are scanned, never asked for by -t: a bare -t name is a prefix
+# match. Says nothing itself and is never to be run in a subshell, as toggle.
+resolve() { # <name> <dir>
+  local want_name="$1" want_dir="$2" name path
+  session="" reason=""
+  if [[ -z "$want_name" || -z "$want_dir" || "$want_name$want_dir" == *[$'\t\n']* ]]; then
+    reason="an entry needs a name and a directory, without tabs or newlines"
+    return 2
+  fi
+
+  while IFS=$'\t' read -r name path; do
+    [[ "$name" == "$want_name" ]] || continue
+    if same_dir "$path" "$want_dir"; then
+      session="$name"
+      return 0
+    fi
+    reason="$want_name is already a session in $(tidy "$path"), not $(tidy "$want_dir")"
+    return 1
+  done < <(tmux list-sessions -F "#{session_name}"$'\t'"#{session_path}" 2>/dev/null)
+
+  if [[ ! -d "$want_dir" ]]; then
+    reason="$(tidy "$want_dir") no longer exists, so $want_name cannot be reopened"
+    return 3
+  fi
+  session="$(tmux new-session -d -P -F '#{session_name}' -s "$want_name" -c "$want_dir" 2>&1)" || {
+    reason="tmux would not reopen $want_name in $(tidy "$want_dir"): $session"
+    session=""
+    return 1
+  }
+}
+
 # What `prefix M` runs. It always exits 0 and prints nothing: run-shell paints
 # anything else over the pane, so the outcome goes to the status line instead.
 toggle_pane() { # <pane id>
@@ -139,6 +192,13 @@ toggle_pane() { # <pane id>
   fi
   return 0
 }
+
+if [[ "${1:-}" == resolve ]]; then
+  [[ $# -eq 3 ]] || usage
+  resolve "$2" "$3" || { rc=$?; printf '%s\n' "$reason" >&2; exit $rc; }
+  printf '%s\n' "$session"
+  exit 0
+fi
 
 [[ $# -ge 2 && "$1" == marks ]] || usage
 case "$2" in
