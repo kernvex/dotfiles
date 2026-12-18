@@ -31,9 +31,19 @@
 #   tmux-sessionizer-store groups rename <old> <new>
 #                                                   a new name, members and order kept; exit 1 if
 #                                                   <new> is taken or <old> is not a group
+#   tmux-sessionizer-store groups colour <group> [<colour>|none]
+#                                                   gives the group a colour, blue, green, pink or
+#                                                   cyan, or none to take it off; exit 2 for any
+#                                                   other colour, 1 if <group> is not a group.
+#                                                   With no colour, prints the group's; exit 1
+#                                                   when it has none
+#   tmux-sessionizer-store groups coloured          colour<TAB>name<TAB>dir for every member of a
+#                                                   coloured group: what the transcript watcher
+#                                                   pushes into each conversation
 #   tmux-sessionizer-store groups choose <name> <dir> [<name> <dir> ...]
 #                                                   the chooser, on a terminal: a group, a new
-#                                                   name, (no group), or ctrl-r to rename
+#                                                   name, (no group), ctrl-r to rename, or
+#                                                   ctrl-o to colour
 #   tmux-sessionizer-store groups choose-pane <pane> the chooser for the pane's session; what
 #                                                   `prefix G` runs in a popup
 #
@@ -69,7 +79,7 @@ MARKS_FILE="$STATE_DIR/marks"
 GROUPS_FILE="$STATE_DIR/groups"
 MAX_MARKS=9
 
-usage() { sed -n '4,38p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '4,48p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # Sets $lines to the file, one element per line, nothing for a file not yet made.
 read_lines() {
@@ -409,6 +419,58 @@ groups_rename() { # <old> <new>
   verdicts+=("renamed $1 to $2")
 }
 
+# A group's colour is put on the prompt bar of every conversation in its
+# sessions (ADR 0017), so it is one of Claude's own /color names. Of those, red,
+# yellow, purple and orange already mean something where the colour shows again,
+# on the window pills: red is needs-you, yellow and orange are a conversation
+# with no colour of its own, purple (mauve there) a window with no conversation.
+# A group in one of them would read as that, so they are refused.
+GROUP_COLOURS="blue green pink cyan"
+REFUSED_COLOURS="red yellow purple orange"
+
+is_group_colour() { [[ " $GROUP_COLOURS " == *" $1 "* ]]; }
+
+# Sets $verdicts, or fails with $reason set, as groups_rename.
+groups_colour() { # <group> <colour|none>
+  local said
+  verdicts=() reason=""
+  if [[ " $REFUSED_COLOURS " == *" $2 "* ]]; then
+    reason="$2 is not a group colour: on the window pills it means something else; choose blue, green, pink or cyan"
+    return 2
+  fi
+  if [[ "$2" != none ]] && ! is_group_colour "$2"; then
+    reason="$2 is not a group colour; choose blue, green, pink or cyan, or none"
+    return 2
+  fi
+  groups_read
+  group_index "$1" && group_has_member "$g" || { reason="there is no group called $1"; return 1; }
+  if [[ "$2" == none ]]; then
+    g_colours[g]="" said="$1 has no colour now"
+  else
+    g_colours[g]="$2" said="$1 is $2 now"
+  fi
+  groups_write || { reason="cannot write $GROUPS_FILE"; return 1; }
+  verdicts+=("$said")
+}
+
+# Every member of a group in a colour a group may carry, "<colour>\t<name>\t<dir>",
+# in the order groups_list gives them. A colour a hand edit wrote that a group
+# may not carry is no colour.
+groups_coloured() {
+  local i j name dir seen=$'\n' key
+  groups_read
+  for ((i = 0; i < ${#g_names[@]}; i++)); do
+    is_group_colour "${g_colours[i]}" || continue
+    for ((j = 0; j < ${#body[@]}; j++)); do
+      ((owner[j] == i)) && parse_entry "${body[j]}" || continue
+      key="$name"$'\t'"${dir%/}"
+      [[ "$seen" == *$'\n'"$key"$'\n'* ]] && continue
+      seen="$seen$key"$'\n'
+      printf '%s\t%s\t%s\n' "${g_colours[i]}" "$name" "$dir"
+    done
+  done
+}
+
 # Every member, "<group>\t<name>\t<dir>", by group in creation order, then by
 # join order; an entry listed twice only under the first group listing it.
 groups_list() {
@@ -472,7 +534,7 @@ chooser_rows() { # <the group of the one entry the chooser is for, or empty> <qu
     group_has_member "$i" || continue
     note=""
     [[ -n "$here" && "${g_names[i]}" == "$here" ]] && note="$dim  current$plain"
-    printf 'g:%s%s%s%s%s%s\n' "${g_names[i]}" "$fs" "${g_names[i]}" "$fs" "$note" "$fs"
+    printf 'g:%s%s%s%s%s%s\n' "${g_names[i]}" "$fs" "$(tinted "${g_colours[i]}" "${g_names[i]}")" "$fs" "$note" "$fs"
   done
   note=""
   [[ -z "$here" && -n "${CHOOSER_ONE:-}" ]] && note="$dim  current$plain"
@@ -480,6 +542,16 @@ chooser_rows() { # <the group of the one entry the chooser is for, or empty> <qu
   if [[ -n "$query" ]] && valid_group_name "$query" 2>/dev/null && ! group_index "$query"; then
     printf '+:%s%s%s%s%s%s\n' "$query" "$fs" "$query" "$fs" "$dim  new group$plain" "$fs"
   fi
+  return 0
+}
+
+# A group's colour is pushed into its conversations by the transcript watcher
+# (claude-tmux-watch), which follows the groups file. It runs while any
+# conversation does, but it may have died; this brings it back, idle or not,
+# so a change made here is pushed. It returns at once and never fails.
+start_watcher() {
+  local watch="$HOME/.local/bin/claude-tmux-watch"
+  [[ -x "$watch" ]] && "$watch" --ensure </dev/null >/dev/null 2>&1
   return 0
 }
 
@@ -498,7 +570,7 @@ say_verdicts() {
 # from the prompt down.
 chooser_fzf() {
   SHELL=/bin/sh fzf --layout reverse --ansi --no-sort --exact +x --delimiter "$CHOOSER_FS" --with-nth 2,3 --nth 1 --accept-nth 1 \
-    --print-query --expect ctrl-r "$@"
+    --print-query --expect ctrl-r,ctrl-o "$@"
 }
 
 # The rename box: the old name to edit, Enter to keep what is typed, Escape back.
@@ -516,6 +588,48 @@ rename_box() { # <group>
   new="${new%"${new##*[![:space:]]}"}"
   [[ "$new" == "$1" ]] && return 0
   if groups_rename "$1" "$new"; then notice="${verdicts[0]}"; else notice="$reason"; fi
+}
+
+# A colour's name drawn in that colour, in the terminal's own eight (as the
+# picker's palette): pink is the theme's magenta slot.
+tinted() { # <colour> <text>
+  local code
+  case "$1" in
+  blue) code=34 ;; green) code=32 ;; pink) code=35 ;; cyan) code=36 ;;
+  *) printf '%s' "$2"; return ;;
+  esac
+  printf '\033[%sm%s\033[39m' "$code" "$2"
+}
+
+# The colour box: the colours a group may wear, then none. Enter gives the one
+# under the cursor; with nothing matching, what is typed, so that a refused
+# colour is refused with its reason rather than silently not offered. Escape
+# goes back. What came of it is $notice, as rename_box's.
+colour_box() { # <group>
+  local out pick query c current="" fs="$CHOOSER_FS" dim=$'\033[2m' plain=$'\033[m' note
+  notice=""
+  groups_read
+  group_index "$1" && is_group_colour "${g_colours[g]}" && current="${g_colours[g]}"
+  out="$(for c in $GROUP_COLOURS none; do
+      note=""
+      [[ "$c" == "${current:-none}" ]] && note="$dim  current$plain"
+      if [[ "$c" == none ]]; then
+        printf 'none%sno colour%s%s%s\n' "$fs" "$fs" "$note" "$fs"
+      else
+        printf '%s%s%s%s%s%s\n' "$c" "$fs" "$(tinted "$c" "$c")" "$fs" "$note" "$fs"
+      fi
+    done | SHELL=/bin/sh fzf --layout reverse --ansi --no-sort --exact +x --delimiter "$fs" --with-nth 2,3 --nth 1 \
+      --accept-nth 1 --print-query --prompt "colour for $1> " --footer 'enter  colour    esc  back')"
+  (($? == 130)) && return 0
+  query="${out%%$'\n'*}" pick=""
+  [[ "$out" == *$'\n'* ]] && pick="${out#*$'\n'}"
+  pick="${pick%%$'\n'*}"
+  if [[ -z "$pick" ]]; then
+    query="${query#"${query%%[![:space:]]*}"}"
+    pick="${query%"${query##*[![:space:]]}"}"
+    [[ -n "$pick" ]] || return 0
+  fi
+  if groups_colour "$1" "$pick"; then notice="${verdicts[0]}"; else notice="$reason"; fi
 }
 
 groups_choose() { # <name> <dir> [<name> <dir> ...]
@@ -540,7 +654,7 @@ groups_choose() { # <name> <dir> [<name> <dir> ...]
     header=()
     [[ -n "$notice" ]] && header=(--header "$notice")
     out="$(chooser_rows "$here" "" | chooser_fzf --prompt "$prompt" --bind "$reload" ${header[@]+"${header[@]}"} \
-      --footer 'enter  choose    ctrl-r  rename group')"
+      --footer 'enter  choose    ctrl-r  rename group    ctrl-o  colour group')"
     rc=$?
     notice=""
     ((rc == 130 || rc == 2)) && return 0
@@ -553,6 +667,10 @@ groups_choose() { # <name> <dir> [<name> <dir> ...]
       [[ "$pick" == g:* ]] && rename_box "${pick#g:}"
       continue
     fi
+    if [[ "$key" == ctrl-o ]]; then
+      [[ "$pick" == g:* ]] && colour_box "${pick#g:}" && start_watcher
+      continue
+    fi
     # Enter with nothing listed under the query: the query is the name.
     if [[ -z "$pick" ]]; then
       query="${query#"${query%%[![:space:]]*}"}"
@@ -563,7 +681,7 @@ groups_choose() { # <name> <dir> [<name> <dir> ...]
     case "$pick" in
     -) groups_leave "$@" ;;
     *) groups_join "${pick#?:}" "$@" ;;
-    esac && say_verdicts || say "groups: $reason"
+    esac && { say_verdicts; start_watcher; } || say "groups: $reason"
     return 0
   done
 }
@@ -586,6 +704,18 @@ groups_command() {
   path)  printf '%s\n' "$GROUPS_FILE" ;;
   list)  groups_list ;;
   names) groups_names ;;
+  coloured) groups_coloured ;;
+  colour)
+    if (($# == 2)); then
+      groups_read
+      group_index "$2" && group_has_member "$g" && is_group_colour "${g_colours[g]}" || exit 1
+      printf '%s\n' "${g_colours[g]}"
+      exit 0
+    fi
+    (($# == 3)) || usage
+    groups_colour "$2" "$3" || { rc=$?; echo "tmux-sessionizer-store: $reason" >&2; exit $rc; }
+    printf '%s\n' "${verdicts[@]}"
+    ;;
   of)
     [[ $# -eq 3 ]] || usage
     groups_read

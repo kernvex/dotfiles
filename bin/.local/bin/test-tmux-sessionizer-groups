@@ -165,6 +165,41 @@ S groups rename "write ups" docs >/dev/null
 S groups join docs delta "$FIX/d" >/dev/null
 check "a colour survives a rename and a join" "docs${tab}blue"$'\n'"ops" "$(S groups names)"
 
+# A group's colour is one Claude can wear on its prompt bar (ticket 15): blue,
+# green, pink or cyan. Red, yellow, purple and orange already mean something on
+# the window pills (needs you, no colour, no conversation), so they are refused.
+out="$(S groups colour ops pink)"; rc=$?
+check "a group is given a colour" "ops is pink now" "$out"
+check "giving a colour exits 0" 0 "$rc"
+check "the colour is named with the group" "docs${tab}blue"$'\n'"ops${tab}pink" "$(S groups names)"
+check "a group's colour is read back" "pink" "$(S groups colour ops)"
+check "the colour is written on the group's header" 1 "$(grep -cx '\[ops\] pink' "$GROUPS_FILE")"
+for c in red yellow purple orange; do
+  S groups colour ops "$c" >/dev/null 2>"$WORK/err"; rc=$?
+  check "$c is refused as a group colour" 2 "$rc"
+  check "and the refusal says why ($c)" 1 "$(grep -c "$c is not a group colour" "$WORK/err")"
+done
+S groups colour ops teal >/dev/null 2>&1;  check "a colour Claude has no name for is refused" 2 "$?"
+S groups colour nothing blue >/dev/null 2>&1; check "colouring a group that does not exist is refused" 1 "$?"
+check "refused colours change nothing" "docs${tab}blue"$'\n'"ops${tab}pink" "$(S groups names)"
+for c in blue green cyan; do
+  S groups colour ops "$c" >/dev/null; check "$c is a group colour" "$c" "$(S groups colour ops)"
+done
+out="$(S groups colour ops none)"; rc=$?
+check "a group's colour is taken off" "ops has no colour now" "$out"
+check "and that exits 0" 0 "$rc"
+S groups colour ops >/dev/null; check "a group with no colour reads back none, exit 1" 1 "$?"
+check "and the header is bare again" 1 "$(grep -cx '\[ops\]' "$GROUPS_FILE")"
+# What the transcript watcher pushes: every member of a group whose colour is
+# one a group may carry. A colour a hand edit put on a header that a group may
+# not carry is not pushed.
+S groups colour docs green >/dev/null
+printf '[docs] green\nbeta\t%s\ndelta\t%s\n\n[ops] red\nalpha\t%s\n\n[bare]\ngamma\t%s\n' \
+  "$FIX/b" "$FIX/d" "$FIX/a" "$FIX/c" > "$GROUPS_FILE"
+check "the members of coloured groups are listed with their colour" \
+  "green${tab}beta$tab$FIX/b"$'\n'"green${tab}delta$tab$FIX/d" "$(S groups coloured)"
+check "a refused colour written by hand is not a group colour" "" "$(S groups colour ops 2>/dev/null)"
+
 # The file is plain text, for hand edits: a ~ is home, a line that is not a
 # member is kept as written, and an entry listed twice is in its first group.
 printf '# my groups\n[one]\nalpha\t~/x\nnot a member\n\n[two]\nalpha\t%s/x\nbeta\t%s\n' "$HOME" "$FIX/b" > "$GROUPS_FILE"
@@ -223,7 +258,7 @@ in_group() { # <test name> <name> <dir> <group>
 # whichever way the picker faces (FZF_DEFAULT_OPTS may turn it at home).
 chooser_rows() {
   screen | sed -e 's/^ *│//' -e 's/│ *$//' | awk '
-    /^(group for .*|rename .* to)>/ { prompt = NR }
+    /^(group for .*|rename .* to|colour for .*)>/ { prompt = NR }
     { text[NR] = $0 }
     END {
       for (i = 1; i <= NR; i++) {
@@ -353,6 +388,39 @@ type_in bkd
 chooser_shows "nor against a group's name" "bkd  new group"
 key Escape
 closes "Escape closes the chooser"
+
+# --- ctrl-o colours the group under the cursor (ticket 15): blue, green, pink or
+# cyan; a refused colour typed in is refused, and the chooser says why ---
+before="$(S groups list)"
+press_G gamma
+type_in go
+chooser_shows "the chooser finds the session's group" "go  current"
+key C-o
+if until_ok 5 toasted "colour for go>"; then ok; else bad "ctrl-o asks for the group's colour" "screen: [$(shown)]"; fi
+chooser_shows "the colours a group may wear are offered, and none" "blue|green|pink|cyan|no colour  current"
+type_in red; key Enter
+said "a refused colour typed in is refused, and the chooser says why" "red is not a group colour"
+check "a refused colour is not given" "" "$(S groups colour go 2>/dev/null)"
+key C-u; type_in go
+chooser_shows "after a refusal the chooser is back" "go  current"
+key C-o
+until_ok 5 toasted "colour for go>"
+key Down Down Enter
+said "a chosen colour is said" "go is pink now"
+check "Enter on a colour gives it to the group" "pink" "$(S groups colour go)"
+key C-u; type_in go; key C-o
+chooser_shows "the group's colour is marked as its own" "blue|green|pink  current|cyan|no colour"
+key Escape
+until_ok 5 chooser_open gamma
+check "Escape in the colour box changes nothing" "pink" "$(S groups colour go)"
+key C-u; type_in go; key C-o
+until_ok 5 toasted "colour for go>"
+type_in "no c"; key Enter
+said "no colour takes the group's colour off" "go has no colour now"
+key Escape
+closes "Escape after colouring closes the chooser"
+check "colouring changes no one's group" "$before" "$(S groups list)"
+S groups colour go cyan >/dev/null
 
 # --- The chooser for several sessions at once, as the picker's grouping key
 # will call it (ticket 11): on a terminal, from inside the server ---
