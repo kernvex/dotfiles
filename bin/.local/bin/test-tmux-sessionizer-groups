@@ -610,6 +610,40 @@ are_rows "a group with no one left to list has no header" \
   "Marks|1 ops [TMUX] beta|2 ops zed|web|web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash|[TMUX] delta|[TMUX] eps|[TMUX] clash|[TMUX] kept|$DIRS"
 quit
 
+# --- A coloured group's header is drawn in its colour (ticket 15); the colour
+# rules still paint the member's line, as they did ---
+# The escapes of the row whose text is exactly <row>: compared, never spelled.
+exact_dress() {
+  T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | WANT="$1" perl -CSD -ne '
+    chomp; my $r = $_; (my $t = $r) =~ s/\e\[[0-9;:]*m//g;
+    $t =~ s/^\x{258C} //; $t =~ s/\s+$//;
+    if ($t eq $ENV{WANT}) { print join("", $r =~ /(\e\[[0-9;:]*m)/g); exit }' | cat -v
+}
+dressed_alike() { [ "$(exact_dress "$1")" = "$(exact_dress "$2")" ]; }
+dressed_apart() { [ "$(exact_dress "$1")" != "$(exact_dress "$2")" ]; }
+saved_groups="$(cat "$GROUPS_FILE")"
+printf '[web] blue\ngamma\t%s\n\n[api] pink\nalpha\t%s\n\n[docs]\ndelta\t%s\n\n[odd] red\neps\t%s\n' \
+  "$FIX/c" "$FIX/a" "$FIX/d" "$FIX/e" > "$GROUPS_FILE"
+start_picker "TS_COLOUR_RULES=('name:gamma:green')"
+are_rows "coloured groups are listed as any other" \
+  "Marks|1 [TMUX] beta|2 zed|web|web [TMUX] gamma|api|api [TMUX] alpha|docs|docs [TMUX] delta|odd|odd [TMUX] eps|[TMUX] clash|[TMUX] kept|$DIRS"
+if dressed_apart web docs; then ok
+else bad "a coloured group's header is drawn apart from an uncoloured one's" "web: [$(exact_dress web)] docs: [$(exact_dress docs)]"; fi
+if dressed_apart web api; then ok
+else bad "two colours are drawn apart" "web: [$(exact_dress web)] api: [$(exact_dress api)]"; fi
+if dressed_alike odd docs; then ok
+else bad "a colour a group may not carry, written by hand, is drawn as none" "odd: [$(exact_dress odd)] docs: [$(exact_dress docs)]"; fi
+member_before="$(exact_dress 'web [TMUX] gamma')"
+S groups colour web none >/dev/null
+if until_ok 5 dressed_alike web docs; then ok
+else bad "a colour taken off is followed by the open picker" "web: [$(exact_dress web)] docs: [$(exact_dress docs)]"; fi
+check "the colour rule paints a member's line the same, whatever its group's colour" \
+  "$member_before" "$(exact_dress 'web [TMUX] gamma')"
+if [ "$(exact_dress 'web [TMUX] gamma')" != "$(exact_dress 'docs [TMUX] delta')" ]; then ok
+else bad "setup: the colour rule paints gamma's line" "gamma: [$(exact_dress 'web [TMUX] gamma')]"; fi
+quit
+printf '%s\n' "$saved_groups" > "$GROUPS_FILE"
+
 check "nothing was written in the repo" "$repo_before" \
   "$(git -C "$REPO" status --porcelain --untracked-files=all 2>/dev/null)"
 
