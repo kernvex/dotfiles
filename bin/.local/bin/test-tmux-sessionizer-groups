@@ -124,7 +124,7 @@ S groups join "api work" beta "$FIX/b" >/dev/null
 check "a group made again is made last" "docs"$'\n'"api work" "$(S groups names)"
 out="$(S groups join docs beta "$FIX/b")"
 check "moving the last member out removes the group it left" \
-  "beta moved from api work to docs, which is gone now it is empty" "$out"
+  "beta moved from api work to docs; api work is gone now it is empty" "$out"
 check "so only the group it went to is left" "docs" "$(S groups names)"
 
 # Several at once, for the picker's own grouping key (ticket 11): every pair
@@ -340,6 +340,36 @@ key Escape
 closes "Escape after renaming closes the chooser"
 check "refused and abandoned renames change nothing" "$before" "$(cat "$GROUPS_FILE")"
 check "the chooser never touched the session" "gamma" "$(current)"
+
+# --- The match is exact: a new name that is scattered through "(no group)" or
+# through a group's name is a new name, not that row ---
+press_G gamma
+type_in go
+chooser_shows "a new name is not matched fuzzily against (no group)" "go  new group"
+key Enter
+in_group "so Enter on it makes the group, rather than leaving one" gamma "$FIX/c" "go"
+press_G gamma
+type_in bkd
+chooser_shows "nor against a group's name" "bkd  new group"
+key Escape
+closes "Escape closes the chooser"
+
+# --- The chooser for several sessions at once, as the picker's grouping key
+# will call it (ticket 11): on a terminal, from inside the server ---
+T switch-client -t '=host'; until_ok 5 on host
+CHOOSE="$(T new-window -P -F '#{pane_id}' -t host: "'$STORE' groups choose alpha '$FIX/a' delta '$FIX/d'")"
+window_says() { T capture-pane -p -t "$CHOOSE" 2>/dev/null | grep -qF -- "$1"; }
+if until_ok 10 window_says "group for 2 sessions>"; then ok
+else bad "the chooser for two sessions says so" "pane: [$(T capture-pane -p -t "$CHOOSE" 2>&1 | grep -v '^ *$')]"; fi
+if ! window_says current; then ok
+else bad "for several sessions no group is marked as theirs" "pane: [$(T capture-pane -p -t "$CHOOSE" | grep -v '^ *$')]"; fi
+wipe
+T send-keys -t "$CHOOSE" -l pair
+until_ok 5 window_says "pair  new group"
+T send-keys -t "$CHOOSE" Enter
+in_group "the first of several sessions joins the chosen group" alpha "$FIX/a" pair
+in_group "and so does the second" delta "$FIX/d" pair
+said "each is said" "alpha moved from backend to pair; backend is gone now it is empty; delta joined pair"
 
 # ==========================================================================
 # The picker: group sections, tags, dead members

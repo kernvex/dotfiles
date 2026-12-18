@@ -366,7 +366,7 @@ groups_join() { # <group> <name> <dir> [<name> <dir> ...]
       owner+=("$target")
       if ((from >= 0)); then
         v="$1 moved from ${g_names[from]} to $want"
-        group_has_member "$from" || v="$v, which is gone now it is empty"
+        group_has_member "$from" || v="$v; ${g_names[from]} is gone now it is empty"
       elif [[ -n "$made" ]]; then
         v="$1 joined $want, a new group"
       else
@@ -459,8 +459,10 @@ groups_names() {
 # The typed text is a row of its own, and comes last, because a name typed for a
 # new group may be part of an old one's: typing "api" with "api work" there puts
 # the cursor on "api work", and the new "api" is one row down. --no-sort keeps
-# that order under a query; +x (no extended search) makes the typed row always
-# match its own query, whatever characters it holds.
+# that order under a query. The match is exact, a plain substring (--exact, and
+# +x for no search syntax): a fuzzy one would put a new name such as "go" on
+# "(no group)", and Enter would take the session out of its group instead. The
+# typed row always holds its own query, so it always matches.
 #
 # Rows are three fields split by the unit separator: what Enter means (g:<name>,
 # - for no group, +:<name> for a new one), what is shown, and a dim note shown
@@ -503,7 +505,7 @@ say_verdicts() {
 # the rows are in an order (groups, then out of them, then new), and it reads
 # from the prompt down.
 chooser_fzf() {
-  SHELL=/bin/sh fzf --layout reverse --ansi --no-sort +x --delimiter "$CHOOSER_FS" --with-nth 2,3 --nth 1 --accept-nth 1 \
+  SHELL=/bin/sh fzf --layout reverse --ansi --no-sort --exact +x --delimiter "$CHOOSER_FS" --with-nth 2,3 --nth 1 --accept-nth 1 \
     --print-query --expect ctrl-r "$@"
 }
 
