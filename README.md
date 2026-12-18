@@ -59,6 +59,9 @@ until you run `git submodule sync --recursive` — see
   `macos/defaults.sh`. Not stowed: cfprefsd rewrites these plists in place and detaches
   symlinks, same as `claude/settings.json`. See
   [`docs/adr/0002-key-repeat-threshold-over-slider-minimum.md`](docs/adr/0002-key-repeat-threshold-over-slider-minimum.md).
+- `test-fixtures/` — data the `bin/.local/bin/test-*` suites read, such as hook input
+  and transcript lines captured from a real Claude Code. Kept out of `bin/` because
+  every file there is linked into `~/.local/bin`; see `test-fixtures/README.md`.
 
 ## tmux + Claude Code
 
