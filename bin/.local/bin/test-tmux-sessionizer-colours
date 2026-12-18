@@ -454,5 +454,61 @@ start_picker <<<"$RULES_FOR_BOTH"
 if choose Acme-notes C-y && [ "$(cat "$WORK/clipboard" 2>/dev/null)" = "$FIX/study/chemistry" ]; then ok
 else bad "ctrl-y on a coloured line copies that session's path" "clipboard: [$(cat "$WORK/clipboard" 2>/dev/null)]"; fi
 
+# The plain lines beside them hand back what they always did.
+start_picker <<<"$RULES_FOR_BOTH"
+is_plain "the line about to be chosen is plain" '[TMUX] annex'
+if choose annex Enter && until_ok 10 on annex; then ok
+else bad "Enter on a plain line among coloured ones jumps to that session" "client is on: [$(current)]"; fi
+
+start_picker <<<"$RULES_FOR_BOTH"
+if choose annex C-y && [ "$(cat "$WORK/clipboard" 2>/dev/null)" = "$FIX/study-old" ]; then ok
+else bad "ctrl-y on a plain line among coloured ones copies that session's path" "clipboard: [$(cat "$WORK/clipboard" 2>/dev/null)]"; fi
+
+# --------------------------------------------------------------------------
+# A row is more than its line, and none of the rest shows or is searched.
+# --------------------------------------------------------------------------
+screen() { T capture-pane -p -t "$RUN"; }
+start_picker </dev/null; PLAIN_SCREEN="$(screen)"; quit
+start_picker <<<"$RULES_FOR_BOTH"
+if [ "$(screen)" = "$PLAIN_SCREEN" ]; then ok
+else bad "with rules the list reads, character for character, as without" \
+         "$(diff <(echo "$PLAIN_SCREEN") <(screen) 2>&1)"; fi
+
+# A session's directory is behind its line, not in it: a word found only there
+# finds nothing, and the line still starts and ends where it is drawn to.
+search "'study" Acme
+for s in atrium beaker pipette; do
+  if gone "$s"; then ok; else bad "a word in $s's directory does not find it" "pane: [$(screen)]"; fi
+done
+if [ "$(paint "$FIX/study/dirs/Acme-folder")" != absent ]; then ok
+else bad "the same word still finds a directory that has it" "pane: [$(screen)]"; fi
+T send-keys -t "$RUN" C-u
+search '^[TMUX] pipette$' beaker
+if [ "$(paint '[TMUX] pipette')" != absent ] && gone atrium; then ok
+else bad "a line is anchored at its own start and end" "pane: [$(screen)]"; fi
+quit
+
+# Walked directories are chosen and yanked as they always were, with and
+# without rules.
+pointing_at() { [ "$(pointed)" = "$1" ]; }
+choose_dir() { # <directory> <key>
+  T send-keys -t "$RUN" -l "$(basename "$1")"
+  until_ok 10 pointing_at "$1" || return 1
+  leave "$2"
+}
+for conf in '' "$RULES_FOR_BOTH"; do
+  start_picker <<<"$conf"
+  if choose_dir "$FIX/study/dirs/Acme-folder" C-y \
+     && [ "$(cat "$WORK/clipboard" 2>/dev/null)" = "$FIX/study/dirs/Acme-folder" ]; then ok
+  else bad "ctrl-y on a directory copies it, given [$conf]" "clipboard: [$(cat "$WORK/clipboard" 2>/dev/null)]"; fi
+
+  start_picker <<<"$conf"
+  if choose_dir "$FIX/study/dirs/Acme-folder" Enter && until_ok 10 on Acme-folder \
+     && [ "$(T display-message -p -t '=Acme-folder:' '#{session_path}')" = "$FIX/study/dirs/Acme-folder" ]; then ok
+  else bad "Enter on a directory opens a session there, given [$conf]" "client is on: [$(current)]"; fi
+  # Off it before it goes: a client on a session that is killed is detached.
+  T switch-client -t host 2>/dev/null; T kill-session -t '=Acme-folder' 2>/dev/null
+done
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
