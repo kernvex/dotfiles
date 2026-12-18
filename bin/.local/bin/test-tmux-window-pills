@@ -177,21 +177,40 @@ expect_ne() { # <desc> <a> <b>
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+# Today's colours (peach, yellow, and the shell window's) are pinned to the
+# theme's names: they are not being retuned. The allowed colours' shades are
+# judged by eye and may move (ADR 0014), so those are only compared: with
+# orange, with a shell window, with each other, and with a reference
+# conversation of the same colour.
+SHELL_PANE="$(T new-window -d -P -F '#{pane_id}' -t pills -c "$SCRATCH" bash)"
+shell_pill() { pill "$SHELL_PANE" "$1"; }   # <inactive|active> — no conversation
+
 t_allowed_colour_is_worn() {
   local plain blue
   plain="$(conversation)"
   blue="$(conversation blue)"
   expect_eq "an uncoloured conversation's pill is orange" "$(thm peach)" "$(number_of "$plain" inactive)"
-  expect_eq "a blue conversation's pill is blue" "$(thm blue)" "$(number_of "$blue" inactive)"
+  expect_ne "a blue conversation's pill is not orange" \
+    "$(pill "$plain" inactive)" "$(pill "$blue" inactive)"
+  expect_ne "nor a shell window's" "$(shell_pill inactive)" "$(pill "$blue" inactive)"
 }
 
 t_every_allowed_colour_is_worn() {
-  # Claude's names map to the theme's: cyan is the theme's sky.
-  local c want pane
-  for c in green:green pink:pink cyan:sky; do
-    pane="$(conversation "${c%%:*}")"
-    want="$(thm "${c#*:}")"
-    expect_eq "a ${c%%:*} conversation's pill is ${c#*:}" "$want" "$(number_of "$pane" inactive)"
+  # Each allowed colour is its own: not orange, not a shell window, and no two
+  # alike (cyan included, which the theme calls sky).
+  local plain c pane seen="" p
+  plain="$(conversation)"
+  for c in blue green pink cyan; do
+    pane="$(conversation "$c")"
+    p="$(pill "$pane" inactive)"
+    expect_ne "a $c conversation's pill is not orange" "$(pill "$plain" inactive)" "$p"
+    expect_ne "a $c conversation's pill is not a shell window's" "$(shell_pill inactive)" "$p"
+    case "$seen" in
+      *"|$p|"*) fail "a $c conversation's pill is unlike the other colours'"
+                printf '        got: %s, already worn by another colour\n' "$p" ;;
+      *) ok ;;
+    esac
+    seen="$seen|$p|"
   done
 }
 
@@ -228,6 +247,8 @@ t_refused_colour_is_orange() {
   plain="$(conversation)"
   for c in red yellow purple orange; do
     pane="$(conversation blue)"
+    expect_ne "setup: the $c conversation starts blue" \
+      "$(pill "$plain" inactive)" "$(pill "$pane" inactive)"
     colour "$pane" "$c"
     expect_eq "a $c conversation's pill is orange" \
       "$(pill "$plain" inactive)" "$(pill "$pane" inactive)"
@@ -238,22 +259,24 @@ t_refused_colour_is_orange() {
 
 t_pill_follows_the_active_pane() {
   # Two conversations split in one window: the pill wears the colour of the
-  # pane tmux calls active, the same pane its Claude detector looks at.
-  local left right
+  # pane tmux calls active, the same pane its Claude detector looks at. It is
+  # compared with lone blue and pink conversations' pills.
+  local left right blue pink
+  blue="$(conversation blue)"; pink="$(conversation pink)"
   left="$(conversation blue)"
   right="$(T split-window -P -F '#{pane_id}' -t "$left" -c "$SCRATCH" bash)"
   claude_in "$right"
   colour "$right" pink
   expect_eq "the pill wears the active (pink) conversation's colour" \
-    "$(thm pink)" "$(number_of "$right" inactive)"
+    "$(pill "$pink" inactive)" "$(pill "$right" inactive)"
   T select-pane -t "$left"
   expect_eq "selecting the blue pane turns the pill blue" \
-    "$(thm blue)" "$(number_of "$left" inactive)"
-  expect_eq "and its active look follows too" \
-    "$(thm blue)" "$(label_of "$left" active)"
+    "$(pill "$blue" inactive)" "$(pill "$left" inactive)"
+  expect_eq "and its focused look follows too" \
+    "$(pill "$blue" active)" "$(pill "$left" active)"
   T select-pane -t "$right"
   expect_eq "selecting the pink pane again turns it back" \
-    "$(thm pink)" "$(number_of "$right" inactive)"
+    "$(pill "$pink" inactive)" "$(pill "$right" inactive)"
 }
 
 t_windows_without_a_conversation_are_unchanged() {
@@ -269,16 +292,16 @@ t_colour_left_behind_by_a_dead_claude_is_not_worn() {
   # kill -9 skips every exit hook, so the conversation's colour is left on
   # the pane under the shell that ran Claude. The pill must look at what runs
   # in the pane, not at what was once stamped on it (ADR 0016).
-  local pane shell
-  shell="$(T new-window -d -P -F '#{pane_id}' -t pills -c "$SCRATCH" bash)"
+  local pane
   pane="$(conversation green)"
-  expect_eq "setup: the conversation wears green" "$(thm green)" "$(number_of "$pane" inactive)"
+  expect_ne "setup: the conversation wears its colour" \
+    "$(shell_pill inactive)" "$(pill "$pane" inactive)"
   pkill -9 -P "$(T display -p -t "$pane" '#{pane_pid}')" 2.1.999
   until_ok 5 not_mock "$pane" || fail "setup: the mock Claude died"
   expect_eq "the shell left behind wears a shell window's pill" \
-    "$(pill "$shell" inactive)" "$(pill "$pane" inactive)"
+    "$(shell_pill inactive)" "$(pill "$pane" inactive)"
   expect_eq "and its active look is a shell window's too" \
-    "$(pill "$shell" active)" "$(pill "$pane" active)"
+    "$(shell_pill active)" "$(pill "$pane" active)"
 }
 
 t_allowed_colour_is_worn
