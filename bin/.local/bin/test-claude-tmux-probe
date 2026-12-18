@@ -51,6 +51,7 @@ done
 cat > "$SCRATCH/fake-check" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$1" >> "$FAKE_RUNS"
+ps -o pgid= -p $$ | tr -d ' ' > "$FAKE_RUNS.pgid"
 sleep "${FAKE_SLEEP:-0}"
 if [ -n "${FAKE_DRIFT:-}" ]; then
   echo "checking..."
@@ -118,6 +119,11 @@ t_hook_silent_and_detached() {
   until_ok 5 runs_are 1 && ok || fail "the probe ran for a new version"
   assert_eq "the probe was given the running binary" "$SCRATCH/versions/9.1.0" \
     "$(tail -1 "$RUNS" 2>/dev/null)"
+  # Out of the hook's process group (its own session), so nothing that
+  # signals the hook's group when Claude ends takes the probe with it.
+  local mine; mine="$(ps -o pgid= -p $$ | tr -d ' ')"
+  [ -s "$RUNS.pgid" ] && [ "$(cat "$RUNS.pgid")" != "$mine" ] \
+    && ok || fail "the probe runs outside the hook's process group"
 }
 
 t_pass_recorded_once_per_version() {
@@ -131,6 +137,11 @@ t_pass_recorded_once_per_version() {
   until_ok 5 runs_are 2 && ok || fail "a newer version is probed"
   until_ok 10 grep -qx 9.2.0 "$STATE/probe-verified" 2>/dev/null \
     && ok || fail "the newer version is recorded"
+  # An older Claude still running fires SessionStart too (on /clear, say):
+  # two installed versions must not re-probe each other by turns.
+  session_start 9.1.0 >/dev/null
+  sleep 1.5
+  assert_eq "an older verified version is not probed again" 2 "$(runs)"
 }
 
 t_failure_reported() {
@@ -141,8 +152,8 @@ t_failure_reported() {
     && ok || fail "a failure writes the version and the drifted assertion to the log"
   has_message() { messages | grep -q "9.3.0.*$drift"; }
   until_ok 10 has_message && ok || fail "a failure shows a tmux message naming the drift"
-  assert_eq "a failure does not record the version as verified" "9.2.0" \
-    "$(cat "$STATE/probe-verified" 2>/dev/null)"
+  grep -qx 9.3.0 "$STATE/probe-verified" 2>/dev/null \
+    && fail "a failure does not record the version as verified" || ok
   session_start 9.3.0 "FAKE_DRIFT=$drift" >/dev/null
   sleep 1.5
   assert_eq "a drifted version is not probed again at every start" 3 "$(runs)"
@@ -180,13 +191,13 @@ t_by_hand() {
     *) fail "by hand: prints the drifted assertion (got: $out)";; esac
   grep -q "9.6.0.*pane title: no /rename in the title" "$STATE/probe.log" \
     && ok || fail "by hand: drift is logged"
-  assert_eq "by hand: drift does not record the version" "9.4.0" \
-    "$(cat "$STATE/probe-verified" 2>/dev/null)"
+  grep -qx 9.6.0 "$STATE/probe-verified" 2>/dev/null \
+    && fail "by hand: drift does not record the version" || ok
 
   out="$(by_hand 9.6.0)"; code=$?
   assert_eq "by hand: re-check after a fix passes" 0 "$code"
-  assert_eq "by hand: the fixed version is recorded" "9.6.0" \
-    "$(cat "$STATE/probe-verified" 2>/dev/null)"
+  grep -qx 9.6.0 "$STATE/probe-verified" 2>/dev/null \
+    && ok || fail "by hand: the fixed version is recorded"
 }
 
 t_hook_silent_and_detached

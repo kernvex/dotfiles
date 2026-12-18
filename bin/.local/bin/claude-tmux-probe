@@ -54,8 +54,8 @@ Usage:
         detached and return at once. Silent; always exits 0.
 
 State, under ${XDG_STATE_HOME:-~/.local/state}/claude-tmux/:
-  probe-verified   the last version that passed
-  probe-failed     the last version that drifted (not re-probed on start)
+  probe-verified   versions that passed, one per line, newest last
+  probe-failed     versions that drifted, likewise (not re-probed on start)
   probe.log        one line per run: time, version, pass | drift and what
   probe-last-run   the steps and screens of the last run, for diagnosis
 
@@ -99,25 +99,40 @@ TIMEOUT = 240          # seconds for the whole live check
 
 # ---------------------------------------------------------------- state
 
-def read_state(path):
+# Versions are kept as sets, not one value: an older Claude still running
+# starts sessions too (/clear fires SessionStart), and two versions in use
+# side by side must not re-probe each other by turns.
+KEEP = 20
+
+
+def versions(path):
     try:
         with open(path) as f:
-            return f.read().strip()
+            return [line.strip() for line in f if line.strip()]
     except OSError:
-        return ""
+        return []
 
 
-def write_state(path, value):
+def write_versions(path, values):
     os.makedirs(STATE, exist_ok=True)
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w") as f:
-        f.write(value + "\n")
+        f.writelines(v + "\n" for v in values[-KEEP:])
     os.replace(tmp, path)
+
+
+def add(path, version):
+    write_versions(path, [v for v in versions(path) if v != version] + [version])
+
+
+def discard(path, version):
+    if version in versions(path):
+        write_versions(path, [v for v in versions(path) if v != version])
 
 
 def settled(version):
     """Already probed: passed, or failed and reported once."""
-    return version in (read_state(VERIFIED), read_state(FAILED))
+    return version in versions(VERIFIED) or version in versions(FAILED)
 
 
 def claim():
@@ -213,12 +228,12 @@ def probe(version, binary, sock, base):
         pass
     passed, what = run_check(binary, base)
     if passed:
-        write_state(VERIFIED, version)
-        if read_state(FAILED) == version:
-            os.remove(FAILED)
+        add(VERIFIED, version)
+        discard(FAILED, version)
         log(version, "pass")
     else:
-        write_state(FAILED, version)
+        add(FAILED, version)
+        discard(VERIFIED, version)
         log(version, "drift\t" + what)
         shown = LOG.replace(HOME, "~", 1)
         tell(sock, "claude-tmux-probe: Claude Code %s drifted: %s (see %s)" % (version, what, shown))
