@@ -612,7 +612,8 @@ tinted() { # <colour> <text>
 # The colour box: the colours a group may wear, then none. Enter gives the one
 # under the cursor; with nothing matching, what is typed, so that a refused
 # colour is refused with its reason rather than silently not offered. Escape
-# goes back. What came of it is $notice, as rename_box's.
+# goes back. What came of it is $notice, as rename_box's; it fails when no
+# colour was given.
 colour_box() { # <group>
   local out pick query c current="" fs="$CHOOSER_FS" dim=$'\033[2m' plain=$'\033[m' note
   notice=""
@@ -628,16 +629,17 @@ colour_box() { # <group>
       fi
     done | SHELL=/bin/sh fzf --layout reverse --ansi --no-sort --exact +x --delimiter "$fs" --with-nth 2,3 --nth 1 \
       --accept-nth 1 --print-query --prompt "colour for $1> " --footer 'enter  colour    esc  back')"
-  (($? == 130)) && return 0
+  (($? == 130)) && return 1
   query="${out%%$'\n'*}" pick=""
   [[ "$out" == *$'\n'* ]] && pick="${out#*$'\n'}"
   pick="${pick%%$'\n'*}"
   if [[ -z "$pick" ]]; then
     query="${query#"${query%%[![:space:]]*}"}"
     pick="${query%"${query##*[![:space:]]}"}"
-    [[ -n "$pick" ]] || return 0
+    [[ -n "$pick" ]] || return 1
   fi
-  if groups_colour "$1" "$pick"; then notice="${verdicts[0]}"; else notice="$reason"; fi
+  groups_colour "$1" "$pick" || { notice="$reason"; return 1; }
+  notice="${verdicts[0]}"
 }
 
 groups_choose() { # <name> <dir> [<name> <dir> ...]

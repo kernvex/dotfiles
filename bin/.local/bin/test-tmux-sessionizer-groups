@@ -391,6 +391,10 @@ closes "Escape closes the chooser"
 
 # --- ctrl-o colours the group under the cursor (ticket 15): blue, green, pink or
 # cyan; a refused colour typed in is refused, and the chooser says why ---
+# The colour is pushed by the transcript watcher, which the chooser starts after
+# a change in case it died: a stand-in here records that it was.
+printf '#!/bin/sh\necho "$*" >> %q\n' "$WORK/watcher-starts" > "$HOME/.local/bin/claude-tmux-watch"
+chmod +x "$HOME/.local/bin/claude-tmux-watch"
 before="$(S groups list)"
 press_G gamma
 type_in go
@@ -408,6 +412,7 @@ until_ok 5 toasted "colour for go>"
 key Down Down Enter
 said "a chosen colour is said" "go is pink now"
 check "Enter on a colour gives it to the group" "pink" "$(S groups colour go)"
+check "and the transcript watcher is started, to push it" "--ensure" "$(cat "$WORK/watcher-starts" 2>/dev/null)"
 key C-u; type_in go; key C-o
 chooser_shows "the group's colour is marked as its own" "blue|green|pink  current|cyan|no colour"
 key Escape
@@ -421,6 +426,7 @@ key Escape
 closes "Escape after colouring closes the chooser"
 check "colouring changes no one's group" "$before" "$(S groups list)"
 S groups colour go cyan >/dev/null
+rm -f "$HOME/.local/bin/claude-tmux-watch"
 
 # --- The chooser for several sessions at once, as the picker's grouping key
 # will call it (ticket 11): on a terminal, from inside the server ---
