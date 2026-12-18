@@ -67,7 +67,7 @@ plugins, no `CLAUDE.md`. `work-seat/` is the template that fixes that, and
 
 | entry | kind | why |
 |---|---|---|
-| `settings.json` | file | The work profile: status line, model, and the `disable*` flags that keep a client seat off connectors, remote control and workflows |
+| `settings.json` | file | The work profile: status line, model, the `disable*` flags that keep a client seat off connectors, remote control and workflows, and the conversation-state hooks (below) |
 | `CLAUDE.md` | relative symlink | Global instructions apply to client work too — one file, not a copy that drifts |
 | `plugins` | relative symlink | Plugin installs are large and identical per seat; sharing them avoids re-downloading a marketplace per client |
 | `skills` | relative symlink | The `~/.claude/skills` farm — personal skills plus the job-skills shadows. A client seat *especially* needs the shadows: they are what keeps `/to-spec` in a work clone writing to the Sidecar instead of the employer's tree |
@@ -90,3 +90,18 @@ every `/model` switch made in that seat.
 
 The `statusLine` command and the hooks use `$HOME`, so the tracked file carries no
 username.
+
+## Conversation-state hooks
+
+Both `settings.json` files run `claude-tmux-track` at `SessionStart` and
+`claude-tmux-state` on every event that moves a conversation between *working*,
+*needs permission*, *question* and *your turn*, so that the sessionizer can show
+each pane's state (ADR 0016). Neither does anything outside tmux.
+
+**Existing work seats need them added by hand.** Seeding never overwrites, so a
+seat created before these hooks were in the template keeps the `settings.json` it
+was seeded with: copy the template's `hooks` block into `~/.claude-<slug>/settings.json`.
+A seat without them shows its conversations with no state, which looks exactly like
+Claude not running there; that is the first thing to check when a work session looks
+wrongly quiet. The work-seat template denies `AskUserQuestion`, so *question* never
+appears in a work seat.

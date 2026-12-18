@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""claude-tmux-state: Claude Code hook target that stamps the pane it runs in
+with what its conversation is doing (ADR 0016).
+
+Registered for every event it reads, in the personal seat's settings and the
+work-seat template (claude/.claude/settings.json, claude/work-seat/
+settings.json). Claude pipes the hook input JSON to stdin; hook_event_name,
+tool_name and agent_id are the fields used.
+
+The transitions are the ones measured on Claude Code 2.1.352 (test-fixtures/
+claude-code-2.1.352/hooks, and the spec's "Conversation state"). Two things are
+tracked per pane: the conversation's own state, and its subagents, as a set of
+agent ids (SubagentStop also fires for Claude's own side agents, which never
+had a SubagentStart, so a bare counter would drift) plus the subset of them
+with a permission prompt open. The pane shows *needs permission* while any
+subagent's prompt is open, else the conversation's own state.
+
+  An event carrying agent_id is a subagent's, and never sets the conversation's
+  own state (a subagent's tool calls run while the parent is at *your turn*):
+    SubagentStart                     the id joins the running set
+    SubagentStop                      the id leaves both sets, if present
+    PermissionRequest                 the id's prompt is open
+    Pre/PostToolUse(Failure), PostToolBatch   the id's prompt is closed
+  Otherwise:
+    PermissionRequest                 needs permission; question if the tool
+                                      is AskUserQuestion
+    PreToolUse of AskUserQuestion     question
+    UserPromptSubmit, any other PreToolUse, PostToolUse(Failure),
+    PostToolBatch, Pre/PostCompact    working
+    Stop, StopFailure, Interrupt      your turn
+    SessionStart                      your turn, and both sets emptied (a pane
+                                      killed with kill -9 never sent SessionEnd)
+    SessionEnd                        no state
+  Anything else is ignored. Approving a permission prompt fires nothing, so
+  *needs permission* lasts until the approved tool finishes.
+
+Pane options written (the interface for readers):
+  @claude_state      permission | question | your-turn | working; unset when none
+  @claude_subagents  running subagents, a number; unset when none
+Private to this hook: @claude_turn (the conversation's own state),
+@claude_agents and @claude_prompting (the two id sets, space-separated).
+
+Stamps outlive Claude (kill -9 skips every exit hook), so a reader counts them
+only while the pane's foreground command is Claude's: a version number, as the
+window pills test it (#{m:[0-9]*,#{pane_current_command}}).
+
+Every event also starts the server's transcript watcher if it is not running
+(claude-tmux-watch --ensure): the watcher exits when no conversation pane is
+left, or may crash, and SessionStart alone would not bring it back.
+
+Contract (the same as claude-tmux-track's): print NOTHING to stdout; ALWAYS
+exit 0, since these hooks sit in the path of every tool call and permission
+prompt; no-op outside tmux. Errors land in hook.err.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+import traceback
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
+                     "claude-tmux")
+HOOK_ERR = os.path.join(HOME, ".local", "state", "claude-tmux", "hook.err")
+WATCH = os.path.join(HOME, ".local", "bin", "claude-tmux-watch")
+
+US = "\x1f"
+WORKING = {"UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
+           "PostToolBatch", "PreCompact", "PostCompact"}
+YOUR_TURN = {"Stop", "StopFailure", "Interrupt"}
+CLOSES_PROMPT = {"PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch"}
+QUESTION_TOOL = "AskUserQuestion"
+
+
+def transition(d, turn, running, prompting):
+    """The state after one hook input: (turn, running, prompting), or None
+    when the event changes nothing. turn is the conversation's own state
+    ("" for none); running and prompting are sets of agent ids."""
+    event = d.get("hook_event_name") or ""
+    agent = d.get("agent_id") or ""
+    tool = d.get("tool_name") or ""
+
+    if agent:
+        if event == "SubagentStart":
+            running = running | {agent}
+        elif event == "SubagentStop":
+            running = running - {agent}
+            prompting = prompting - {agent}
+        elif event == "PermissionRequest":
+            prompting = prompting | {agent}
+        elif event in CLOSES_PROMPT:
+            prompting = prompting - {agent}
+        else:
+            return None
+        return turn, running, prompting
+
+    if event == "PermissionRequest":
+        return ("question" if tool == QUESTION_TOOL else "permission"), running, prompting
+    if event == "PreToolUse" and tool == QUESTION_TOOL:
+        return "question", running, prompting
+    if event in WORKING:
+        return "working", running, prompting
+    if event in YOUR_TURN:
+        return "your-turn", running, prompting
+    if event == "SessionStart":
+        return "your-turn", set(), set()
+    if event == "SessionEnd":
+        return "", set(), set()
+    return None
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", *args], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True)
+
+
+def locked(sock):
+    """Serialise this server's state hooks: the sets are read, changed and
+    written back, and events arrive within milliseconds of each other. Bounded
+    and fail-open: after about a second the hook goes ahead unlocked rather
+    than hold up Claude. The kernel drops the lock when the process ends."""
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        name = "state-%s.lock" % hashlib.sha1(sock.encode()).hexdigest()[:16]
+        handle = open(os.path.join(STATE, name), "a")
+    except OSError:
+        return None
+    for _ in range(100):
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except OSError:
+            time.sleep(0.01)
+    return handle
+
+
+def words(text):
+    return set(text.split())
+
+
+def stamp(pane, turn, running, prompting):
+    shown = "permission" if prompting else turn
+    args = []
+    for option, value in (("@claude_turn", turn),
+                          ("@claude_agents", " ".join(sorted(running))),
+                          ("@claude_prompting", " ".join(sorted(prompting))),
+                          ("@claude_state", shown),
+                          ("@claude_subagents", str(len(running)) if running else "")):
+        args += (["set", "-p", "-t", pane, option, value] if value
+                 else ["set", "-pu", "-t", pane, option]) + [";"]
+    tmux(*args[:-1])
+
+
+def ensure_watcher():
+    if not os.access(WATCH, os.X_OK):
+        return
+    subprocess.Popen([WATCH, "--ensure"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def main():
+    sock = os.environ.get("TMUX", "").split(",")[0]
+    pane = os.environ.get("TMUX_PANE", "")
+    if not sock or not pane:
+        return
+    try:
+        d = json.load(sys.stdin)
+    except ValueError:
+        return
+    if not isinstance(d, dict):
+        return
+
+    if d.get("hook_event_name") != "SessionEnd":
+        ensure_watcher()
+
+    lock = locked(sock)
+    try:
+        now = tmux("display", "-p", "-t", pane,
+                   US.join(("#{@claude_turn}", "#{@claude_agents}", "#{@claude_prompting}")))
+        if now.returncode != 0:
+            return
+        turn, running, prompting = (now.stdout.rstrip("\n").split(US) + ["", ""])[:3]
+        after = transition(d, turn, words(running), words(prompting))
+        if after is not None:
+            stamp(pane, *after)
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        try:
+            os.makedirs(os.path.dirname(HOOK_ERR), exist_ok=True)
+            with open(HOOK_ERR, "a") as err:
+                err.write("claude-tmux-state: " + traceback.format_exc())
+        except Exception:
+            pass
+    sys.exit(0)
