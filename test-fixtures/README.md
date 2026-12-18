@@ -22,6 +22,7 @@ exactly as Claude wrote them:
 | Real value | Becomes |
 |---|---|
 | home directory | `/home/sample` |
+| user name (in `ls -l` output) | `sample` |
 | working directory | `/home/sample/src/teapot` (project dir `-home-sample-src-teapot`) |
 | the two session ids | `11111111-1111-4111-8111-111111111111`, `22222222-2222-4222-8222-222222222222` |
 | every other UUID | `00000000-0000-4000-8000-0000000000NN`, consistently |
@@ -42,9 +43,9 @@ capture time.
 - **`transcript/title-and-colour-lines.jsonl`**: every `custom-title`, `agent-name`
   and `agent-color` line of one conversation, in file order and verbatim. The other
   line types were left out because they can embed private instruction text. The
-  conversation was renamed `teapot-alpha` and coloured cyan, ran several turns (each
-  re-appended the three lines), then was renamed `teapot-beta` and reset with
-  `/color default`.
+  conversation was renamed `teapot-alpha` and coloured cyan, ran several turns (after
+  some of which Claude re-appended the three lines), then was renamed `teapot-beta` and reset with
+  `/color default`, then ran more turns (which re-appended `default`).
 - **`transcript/ai-title-line.jsonl`**: the line Claude writes when it titles an
   unnamed conversation itself. It is `ai-title`, not `custom-title`.
 - **`transcript/custom-title.json`**: the side file Claude keeps beside the transcript
