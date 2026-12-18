@@ -195,7 +195,7 @@ search() { # <query> <a session it leaves out>
   T send-keys -t "$RUN" -l "$1"; until_ok 10 gone "$2"; }
 gone()   { [ "$(paint "[TMUX] $1")" = absent ]; }
 
-# `000-cursor` sorts first, so the cursor rests there: fzf paints the row it is on
+# `000-cursor` is made first, so the cursor rests there: fzf paints the row it is on
 # with colours of its own, which would pass for a rule's on any line under test.
 for s in 000-cursor Acme Acme-api-42-login Acme-api-2 acme-old MyAcme; do live "$s" "$FIX/plain"; done
 
@@ -217,8 +217,8 @@ printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/fzf-args"\ntee "%s/fzf-input" | "%
 chmod +x "$WORK/stubs/fzf"
 printf '%s\n' --footer 'ctrl-y  yank path' --bind \
   "ctrl-y:execute-silent($(printf %q "$SESSIONIZER") --yank {})+abort" > "$WORK/plain-args"
-printf '%s\n' '[TMUX] 000-cursor' '[TMUX] Acme' '[TMUX] Acme-api-2' '[TMUX] Acme-api-42-login' \
-  '[TMUX] MyAcme' '[TMUX] acme-old' "$FIX/study/dirs/Acme-folder" > "$WORK/plain-input"
+printf '%s\n' '[TMUX] 000-cursor' '[TMUX] Acme' '[TMUX] Acme-api-42-login' '[TMUX] Acme-api-2' \
+  '[TMUX] acme-old' '[TMUX] MyAcme' "$FIX/study/dirs/Acme-folder" > "$WORK/plain-input"
 for conf in '' $'TS_COLOUR_RULES=()\nTS_COLOUR_RULES_COMMAND=""'; do
   rm -f "$WORK/fzf-args" "$WORK/fzf-input"
   start_picker <<<"$conf"
