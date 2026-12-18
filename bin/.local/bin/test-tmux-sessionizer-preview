@@ -137,7 +137,9 @@ preview() {
   screen | perl -CSD -ne 'print "$1\n" if /^.*?\x{2502} ?(.*?)\s*\x{2502}\s*$/' \
     | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'
 }
-shows()   { preview | grep -qF -- "$1"; }
+# Not grep -q: under pipefail, one that quits at its match takes the reader
+# before it down with SIGPIPE, and a match would read as a miss.
+shows()   { preview | grep -F -- "$1" >/dev/null; }
 # Put the cursor on one row by narrowing the list to it, and wait for the
 # preview to speak about that row.
 look_at() { # <query> <text the preview then shows>

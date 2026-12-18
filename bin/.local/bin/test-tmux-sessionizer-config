@@ -138,7 +138,7 @@ case "$(cd -P "$CONFIG_DIR" && pwd)/" in
 mkdir -p "$HOME_DIR/.local/bin"
 ln -s "$HERE/tmux-sessionizer-store" "$HOME_DIR/.local/bin/tmux-sessionizer-store"
 HOME="$HOME_DIR" "$HERE/tmux-sessionizer-store" marks toggle bare "$HOME_DIR/work/bench" >/dev/null
-marked_first() { screen | grep -q '^. 1 \[TMUX\] bare *$'; }
+marked_first() { screen | perl -CSD -pe 's/[\x{256D}\x{2502}\x{2570}].*//' | grep '^. 1 \[TMUX\] bare *$' >/dev/null; }
 open_picker
 if until_ok 5 marked_first; then ok; else bad "the configured store's marks are listed" "pane: [$(screen)]"; fi
 said_nothing "with a mark"
@@ -205,7 +205,9 @@ done
 mkdir -p "$HOME_DIR/.local/bin"
 ln -s "$HERE/tmux-sessionizer-store" "$HOME_DIR/.local/bin/tmux-sessionizer-store"
 HOME="$HOME_DIR" "$HERE/tmux-sessionizer-store" marks toggle bare "$HOME_DIR/work/bench" >/dev/null
-marked_first() { screen | grep -q '^. 1 \[TMUX\] bare *$'; }
+# The row up to the preview's box. grep reads to the end, not -q: under pipefail
+# a grep that quits at its match takes the perl before it down with SIGPIPE.
+marked_first() { screen | perl -CSD -pe 's/[\x{256D}\x{2502}\x{2570}].*//' | grep '^. 1 \[TMUX\] bare *$' >/dev/null; }
 open_picker
 if until_ok 5 marked_first; then ok; else bad "the configured store's marks are listed" "pane: [$(screen)]"; fi
 said_nothing "with a mark"
