@@ -247,6 +247,8 @@ the same day.
 - Claude's colour names map to theme colours as follows: blue→blue, green→green, pink→pink, cyan→sky. The refused colours map too (red→red, yellow→yellow, purple→mauve, orange→peach), because a pill may still need to show the default orange.
 - A group may carry one of blue, green, pink or cyan. Red, yellow, purple and orange are refused at assignment.
 - **Push:** `/color <name>` is typed into a conversation's pane only when its state is *your turn* or it has just started, and is verified by reading the transcript's newest `agent-color` entry. Pushes happen when a conversation starts in a coloured group's session, and when a group's colour or membership changes. A conversation not at *your turn* is pushed at its next *your turn*.
+  - Taking a group's colour off (`prefix G`), or a session leaving a coloured group, types `/color default` into those conversations at their next *your turn*, through the same empty-prompt gate, so that prompt bar, pill and header agree. A session rename is not a leave.
+  - A push is typed at most twice in one *your turn*. After three turns in which it was typed and never confirmed, it is given up for that pane and colour, with one tmux message; a new colour, or a new conversation in the pane, starts afresh.
 - **Read-back:** the watcher reads the newest `agent-color` entry.
   - In a grouped conversation, an allowed colour becomes the group's colour, and the other members follow at their next *your turn*.
   - `default` clears the group colour.

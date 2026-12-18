@@ -221,6 +221,12 @@ mkdir -p "$FIX/host"
 T new-session -d -s host -c "$FIX/host" -x 160 -y 40 "sleep 900" \
   || { echo "could not start scratch server"; exit 1; }
 SOCKPATH="$(T display -p '#{socket_path}')"
+# The shipped session-rename hooks, so that a renamed session keeps its group
+# as it does on a real server (tmux-sessionizer-renames tests them).
+REPO="$(cd -P "$HERE/../../.." && pwd)"
+grep -E '^(set-hook -g session-(created|renamed) |run-shell .*tmux-sessionizer-store )' \
+  "$REPO/tmux/.tmux.conf" > "$WORK/hooks.tmux"
+T source-file "$WORK/hooks.tmux" || bad "setup: the session-rename hooks load" "tmux would not source them"
 
 session() { # <name> -- a live session in its own directory
   mkdir -p "$FIX/$1"
@@ -306,7 +312,8 @@ if until_ok 3 pushed "$C_LOG" green; then ok
 else bad "so is one that was asking, when its turn comes" "received: [$(cat "$C_LOG")]"; fi
 
 # ==========================================================================
-# Membership: joining a coloured group brings its colour; leaving types nothing
+# Membership: joining a coloured group brings its colour; leaving it takes the
+# colour off again, at the conversation's turn
 # ==========================================================================
 session ladle
 D="$(conversation 4 ladle)"; D_LOG="$(log_of 4)" D_TR="$(tr_of 4)"
@@ -316,10 +323,17 @@ S groups join web ladle "$FIX/ladle" >/dev/null
 if until_ok 3 pushed "$D_LOG" green; then ok
 else bad "a session that joins a coloured group has its conversations sent the colour" "received: [$(cat "$D_LOG")]"; fi
 until_ok 3 wears green "$D_TR"
+work "$D" "$D_LOG"
 S groups leave ladle "$FIX/ladle" >/dev/null
+sleep 2
+check "a working conversation that left a coloured group is sent nothing yet" 1 "$(n_pushes "$D_LOG")"
+done_turn "$D"
+if until_ok 3 pushed "$D_LOG" default; then ok
+else bad "a session that leaves a coloured group has its conversations reset at their turn" "received: [$(cat "$D_LOG")]"; fi
+until_ok 3 wears default "$D_TR" || bad "and it wears no colour" "transcript: [$(cat "$D_TR")]"
 S groups join plain ladle "$FIX/ladle" >/dev/null
 sleep 2
-check "leaving a coloured group, or joining one with no colour, types nothing" 1 "$(n_pushes "$D_LOG")"
+check "joining a group with no colour types nothing" 2 "$(n_pushes "$D_LOG")"
 
 # ==========================================================================
 # Never typed into: no conversation state, a shell left with a stale one, a
@@ -412,6 +426,7 @@ messages() { T show-messages | grep ' message: ' || true; }
 group_is()  { [ "$(S groups colour "$1" 2>/dev/null)" = "$2" ]; }
 uncoloured() { ! S groups colour "$1" >/dev/null 2>&1; }
 n_of() { pushes "$1" | grep -c $'\t/color '"$2"'$'; }   # <log> <colour>
+has_n_default() { [ "$(n_of "$1" default)" -ge "$2" ]; }   # <log> <n>
 
 session cup
 session pot
@@ -504,6 +519,57 @@ said_purple() { messages | grep -q 'purple is not a group colour.*pot'; }
 if until_ok 3 said_purple; then ok
 else bad "saying why" "messages: [$(messages | tail -3)]"; fi
 
+# Taking a group's colour off from tmux (prefix G) resets its conversations,
+# each at its turn, so their prompt bars and pills agree with its header.
+for t in "$K_TR" "$L_TR" "$M_TR" "$N_TR"; do until_ok 8 wears blue "$t" || bad "setup: tea wears blue" "$t: [$(cat "$t")]"; done
+sleep 1.5
+work "$M" "$M_LOG"
+S groups colour tea none >/dev/null
+for l in "$K_LOG" "$L_LOG"; do
+  if until_ok 3 has_n_default "$l" 2; then ok
+  else bad "a group's colour taken off from tmux resets each member at its turn" "received: [$(cat "$l")]"; fi
+done
+sleep 1
+check "a working member is not reset yet" 1 "$(n_of "$M_LOG" default)"
+done_turn "$M"
+if until_ok 3 has_n_default "$M_LOG" 2; then ok
+else bad "and is reset when its turn comes" "received: [$(cat "$M_LOG")]"; fi
+for t in "$K_TR" "$L_TR" "$M_TR"; do until_ok 3 wears default "$t" || bad "the members wear no colour" "$t: [$(cat "$t")]"; done
+
+# A session renamed keeps its group (the hook carries it): its conversations
+# have not left anything, and are typed nothing.
+S groups colour tea green >/dev/null
+for t in "$K_TR" "$L_TR" "$M_TR"; do until_ok 8 wears green "$t" || bad "setup: tea wears green" "$t: [$(cat "$t")]"; done
+sleep 1.5
+greens="$(n_pushes "$K_LOG")"
+T rename-session -t '=cup' mug
+sleep 3
+check "renaming a session in a coloured group types nothing into it" "$greens" "$(n_pushes "$K_LOG")"
+check "and it is still in its group" "tea" "$(S groups of mug "$FIX/cup" 2>/dev/null)"
+
+# A push that is never confirmed is given up after three turns, with one tmux
+# message; a new colour starts afresh.
+session urn
+S groups join deaf urn "$FIX/urn" >/dev/null
+S groups colour deaf blue >/dev/null
+P="$(conversation 16 urn MOCK_DEAF=1)"; P_LOG="$(log_of 16)"
+turn() { work "$P" "$P_LOG"; sleep 1.5; done_turn "$P"; }
+until_ok 7 has_pushes "$P_LOG" 2 || bad "setup: P is pushed twice in its first turn" "received: [$(cat "$P_LOG")]"
+sleep 2.5
+turn; until_ok 7 has_pushes "$P_LOG" 4 || bad "setup: P is pushed twice in its second turn" "received: [$(cat "$P_LOG")]"
+check "no message while it is still being tried" "" "$(messages | grep urn)"
+sleep 2.5
+turn; until_ok 7 has_pushes "$P_LOG" 6 || bad "setup: P is pushed twice in its third turn" "received: [$(cat "$P_LOG")]"
+gave_up() { messages | grep -q 'urn'; }
+if until_ok 5 gave_up; then ok
+else bad "after three unconfirmed turns a tmux message says it gave up" "messages: [$(messages | tail -3)]"; fi
+turn; sleep 5; turn; sleep 5
+check "and nothing more is typed" 6 "$(n_pushes "$P_LOG")"
+check "with that one message only" 1 "$(messages | grep -c urn)"
+S groups colour deaf green >/dev/null
+if until_ok 3 pushed "$P_LOG" green; then ok
+else bad "a new colour is tried afresh" "received: [$(cat "$P_LOG")]"; fi
+
 # Ungrouped: a hand colour is the conversation's own. Nothing stored, nothing
 # typed, no message.
 session jug
@@ -519,7 +585,7 @@ check "and no message is shown for it" "" "$(messages | grep jug)"
 
 never_off_turn "nothing is ever typed into a conversation that is not at its turn" \
   "$A_LOG" "$B_LOG" "$C_LOG" "$D_LOG" "$E_LOG" "$F_LOG" "$G_LOG" "$H_LOG" \
-  "$K_LOG" "$L_LOG" "$M_LOG" "$N_LOG" "$U_LOG"
+  "$K_LOG" "$L_LOG" "$M_LOG" "$N_LOG" "$P_LOG" "$U_LOG"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
