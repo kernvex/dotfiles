@@ -546,6 +546,25 @@ T rename-session -t '=cup' mug
 sleep 3
 check "renaming a session in a coloured group types nothing into it" "$greens" "$(n_pushes "$K_LOG")"
 check "and it is still in its group" "tea" "$(S groups of mug "$FIX/cup" 2>/dev/null)"
+# The hook takes a moment; until it has run, tmux has the new name and the
+# groups the old. Held open here: with the hook off, a rename is not a leave
+# to the watcher, however long the groups lag behind.
+T set-hook -gu session-renamed
+T rename-session -t '=mug' cup
+sleep 3
+check "a renamed session the groups have not caught up with is typed nothing" "$greens" "$(n_pushes "$K_LOG")"
+S rename mug cup "$FIX/cup" >/dev/null
+T source-file "$WORK/hooks.tmux"
+sleep 2
+check "nor once they have" "$greens" "$(n_pushes "$K_LOG")"
+
+# The store missing for a moment (a restow) is not every colour taken off.
+mv "$HOME/.local/bin/tmux-sessionizer-store" "$WORK/store-aside"
+sleep 2.5
+mv "$WORK/store-aside" "$HOME/.local/bin/tmux-sessionizer-store"
+sleep 2.5
+check "a store missing for a moment types nothing" "$greens" "$(n_pushes "$K_LOG")"
+if wears green "$K_TR"; then ok; else bad "and the conversation keeps its group's colour" "transcript: [$(cat "$K_TR")]"; fi
 
 # A push that is never confirmed is given up after three turns, with one tmux
 # message; a new colour starts afresh.
@@ -557,15 +576,15 @@ turn() { work "$P" "$P_LOG"; sleep 1.5; done_turn "$P"; }
 until_ok 7 has_pushes "$P_LOG" 2 || bad "setup: P is pushed twice in its first turn" "received: [$(cat "$P_LOG")]"
 sleep 2.5
 turn; until_ok 7 has_pushes "$P_LOG" 4 || bad "setup: P is pushed twice in its second turn" "received: [$(cat "$P_LOG")]"
-check "no message while it is still being tried" "" "$(messages | grep urn)"
+check "no message while it is still being tried" "" "$(messages | grep 'into urn')"
 sleep 2.5
 turn; until_ok 7 has_pushes "$P_LOG" 6 || bad "setup: P is pushed twice in its third turn" "received: [$(cat "$P_LOG")]"
-gave_up() { messages | grep -q 'urn'; }
+gave_up() { messages | grep -q 'into urn'; }
 if until_ok 5 gave_up; then ok
 else bad "after three unconfirmed turns a tmux message says it gave up" "messages: [$(messages | tail -3)]"; fi
 turn; sleep 5; turn; sleep 5
 check "and nothing more is typed" 6 "$(n_pushes "$P_LOG")"
-check "with that one message only" 1 "$(messages | grep -c urn)"
+check "with that one message only" 1 "$(messages | grep -c 'into urn')"
 S groups colour deaf green >/dev/null
 if until_ok 3 pushed "$P_LOG" green; then ok
 else bad "a new colour is tried afresh" "received: [$(cat "$P_LOG")]"; fi

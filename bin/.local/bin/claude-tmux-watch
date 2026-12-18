@@ -451,6 +451,8 @@ class Watcher:
         after the change does not know what was wanted before, and owes
         nothing.
         """
+        if not self.groups.known:
+            return                  # no store to ask: nothing is known to have changed
         before = self.wanted.get(pane)
         self.wanted[pane] = (info.session, want)
         if before is None or before[0] != info.session:
@@ -592,18 +594,22 @@ class GroupColours:
     Asked of the store (groups coloured), and asked again only when the groups
     file changed: it is rewritten by moving a new file into place, so its
     inode is part of what is compared. No store, or a store that fails, is no
-    colours: nothing is pushed.
+    colours: nothing is pushed. `known` is False then, since a store gone for
+    a moment (a restow) is not every colour taken off; read again in full
+    once it is back.
     """
 
     def __init__(self):
         self.path = None
         self.seen = ()
+        self.known = False
         self.colours = {}   # (session name, directory without a trailing /) -> colour
         self.groups = {}    # (session name, directory without a trailing /) -> group
 
     def refresh(self):
         if not os.access(STORE, os.X_OK):
             self.colours, self.groups = {}, {}
+            self.seen, self.known = (), False
             return
         if self.path is None:
             out = self._store("groups", "path")
@@ -621,7 +627,7 @@ class GroupColours:
         listed = self._store("groups", "list")
         if out is None or listed is None:
             return                  # try again at the next poll
-        self.seen = seen
+        self.seen, self.known = seen, True
         self.colours, self.groups = {}, {}
         for row in out.splitlines():
             fields = row.split("\t")
