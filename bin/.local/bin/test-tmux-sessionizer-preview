@@ -101,12 +101,24 @@ T new-window -d -t lab: -n fume "sleep 900"
 T split-window -d -t lab:fume "tail -f /dev/null"
 T new-window -d -t lab: -n scale "sleep 900"
 
+# Claude Code's native binary is named after its version, and that name is what
+# tmux reports as the pane's command. Only a binary of its own does that: a
+# script reports its interpreter, and a copy of a system one is killed on start.
+# On this Mac cc needs SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk.
+mkdir -p "$WORK/bin"
+printf '#include <unistd.h>\nint main(void) { for (;;) pause(); }\n' > "$WORK/bin/claude.c"
+cc -o "$WORK/bin/2.1.999" "$WORK/bin/claude.c" 2>"$WORK/bin/cc.err" \
+  || bad "a stand-in for Claude Code builds" "cc: [$(cat "$WORK/bin/cc.err")]"
+T new-session -d -s parlour -c "$FIX/plain" -n talk "'$WORK/bin/2.1.999'"
+T split-window -d -t parlour:talk "sleep 900"
+
 start_picker() { # stdin: extra configuration  -> sets RUN, RC, OUT
+  # PICKER_SHELL: the shell fzf runs the preview with, /bin/sh unless told.
   { printf 'TS_SEARCH_PATHS=(%q)\n' "$WALK:2"; cat; } > "$CONF"
   RC="$WORK/rc"; OUT="$WORK/out"; rm -f "$RC" "$OUT"
   T switch-client -t host 2>/dev/null
   RUN="$(T new-window -P -F '#{pane_id}' -t host: -c "$FIX/plain" \
-    "export HOME='$WORK/home' XDG_CONFIG_HOME='$WORK/config' XDG_CACHE_HOME='$WORK/cache'; \
+    "export SHELL='${PICKER_SHELL:-/bin/sh}' HOME='$WORK/home' XDG_CONFIG_HOME='$WORK/config' XDG_CACHE_HOME='$WORK/cache'; \
      '$SESSIONIZER' 2> '$OUT'; echo \$? > '$RC'")"
   until_ok 15 listed
 }
@@ -173,6 +185,9 @@ else bad "a split window's two panes are listed beneath it" "beneath fume: [$pan
 if [ -n "$s" ] && [ "$(printf '%s\n' "$P_LAB" | sed -n "$((s + 1)),\$p" | grep -c .)" -eq 0 ]; then ok
 else bad "the last window, unsplit, is one line too" "preview: [$P_LAB]"; fi
 
+if look_at '^[TMUX] parlour$' talk && shows claude; then ok
+else bad "a pane running Claude Code reads claude, not its version" "preview: [$(preview)]"; fi
+
 # --------------------------------------------------------------------------
 # Walked directories: a repo's branch and short status, a folder's contents.
 # --------------------------------------------------------------------------
@@ -195,7 +210,28 @@ else bad "the preview of a folder inside a repo lists its contents" "preview: [$
 look_at '^[TMUX] lab$' scale
 if beside '[TMUX] lab' scale && ! below '[TMUX] lab' scale; then ok
 else bad "on a wide picker the preview is beside the list" "pane: [$(screen)]"; fi
+# Its box starts where 55% of the 160 columns end, give or take its border.
+corner=($(at '╭'))
+if [ ${#corner[@]} -eq 2 ] && [ "${corner[1]}" -ge 84 ] && [ "${corner[1]}" -le 92 ]; then ok
+else bad "the preview takes the right 45% of a wide picker" "its box starts at column [${corner[1]:-none}] of 160"; fi
 quit
+
+# --------------------------------------------------------------------------
+# The same with a colour rule painting the rows, which is how the picker is
+# always run here, and with fish running the preview, as it does in the popup.
+# --------------------------------------------------------------------------
+for sh in /bin/sh "$(command -v fish)"; do
+  [ -x "$sh" ] || continue
+  PICKER_SHELL="$sh" start_picker <<'CONF'
+TS_COLOUR_RULES=("name:lab:blue" "path:/:orange")
+CONF
+  look_at '^[TMUX] lab$' scale
+  if [ "$(preview)" = "$P_LAB" ]; then ok
+  else bad "a painted row previews as a plain one, with $sh" "preview: [$(preview)], plain: [$P_LAB]"; fi
+  if look_at 'shelf$' flask.txt; then ok
+  else bad "a directory beside painted rows still previews, with $sh" "preview: [$(preview)]"; fi
+  quit
+done
 
 OUTER resize-window -t "$(OUTER list-windows -F '#{window_id}' | head -1)" -x 80 -y 40
 start_picker </dev/null

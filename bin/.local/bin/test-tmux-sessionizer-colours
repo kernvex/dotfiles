@@ -473,11 +473,13 @@ else bad "ctrl-y on a plain line among coloured ones copies that session's path"
 # A row is more than its line, and none of the rest shows or is searched.
 # --------------------------------------------------------------------------
 screen() { T capture-pane -p -t "$RUN"; }
-start_picker </dev/null; PLAIN_SCREEN="$(screen)"; quit
+# The list only: the preview beside it is drawn when it is ready, not with the list.
+list_screen() { screen | list_half; }
+start_picker </dev/null; PLAIN_SCREEN="$(list_screen)"; quit
 start_picker <<<"$RULES_FOR_BOTH"
-if [ "$(screen)" = "$PLAIN_SCREEN" ]; then ok
+if [ "$(list_screen)" = "$PLAIN_SCREEN" ]; then ok
 else bad "with rules the list reads, character for character, as without" \
-         "$(diff <(echo "$PLAIN_SCREEN") <(screen) 2>&1)"; fi
+         "$(diff <(echo "$PLAIN_SCREEN") <(list_screen) 2>&1)"; fi
 
 # A session's directory is behind its line, not in it: a word found only there
 # finds nothing, and the line still starts and ends where it is drawn to.
