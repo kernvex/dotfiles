@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# Tests for the window pills wearing their conversation's colour.
+#
+#   ./test-tmux-window-pills     exit 0 = pass
+#
+# Seam: the RENDERED status bar of a scratch tmux server that sources this
+# checkout's tmux.conf. A window's pill is rendered on its own with
+# `display -p -t <window> '#{T:window-status-format}'` (or …-current-format for
+# the focused look); the first `bg=` is the number block, the second the label.
+# Colours are compared with the theme's own values read back from the server
+# and with each other, never with literal shade codes: the shades are chosen by
+# eye (ADR 0014) and may be retuned without breaking this suite.
+#
+# Conversations are made the production way: a mock Claude (a compiled binary
+# named 2.1.999, so tmux's digit detector sees it as Claude, as it sees the real
+# version-numbered binary) runs in a window, its SessionStart hook input goes
+# through the worktree's claude-tmux-track, which starts the worktree's
+# claude-tmux-watch, and `/color X` typed into the mock is appended to its
+# transcript, where the watcher reads it. No colour is set behind the
+# watcher's back.
+#
+# Isolation: unique socket, scratch HOME (the theme plugins are linked in from
+# the real ~/.tmux, so no network; ~/.tmux.conf links to this checkout's conf) and XDG_STATE_HOME/XDG_DATA_HOME, so neither
+# the watcher's lock nor a resurrect save can land in real state. The conf's
+# ~/.local/bin paths resolve to links into this checkout.
+#
+# EXIT STATUS IS ASSERTED, not just output (test-tmux-open-url's header).
+#
+# The mock needs a working cc; on a Mac whose default SDK will not link, set
+# SDKROOT (see test-claude-tmux).
+set -uo pipefail
+unset TMUX TMUX_PANE
+
+# Resolve the FILE's link: run from ~/.local/bin, a directory-only resolve
+# would source the live conf and drive the live scripts.
+HERE="$(cd -P "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+REPO="$(cd -P "$HERE/../../.." && pwd)"
+CONF="$REPO/tmux/.tmux.conf"
+[ -f "$CONF" ] || { echo "cannot find tmux.conf at $CONF"; exit 1; }
+[ -d "$HOME/.tmux/plugins/tmux" ] || { echo "the catppuccin plugin is not installed under ~/.tmux/plugins"; exit 1; }
+
+SOCK="window-pills-$$-$RANDOM"
+T() { command tmux -L "$SOCK" "$@"; }
+
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS + 1)); }
+fail() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n' "$1"; }
+# Setup runs inside $(…) (it prints the pane id), where a counter would be
+# lost and a message captured: setup failures go to stderr and a file instead.
+setup_fail() { printf '  FAIL  setup: %s\n' "$1" >&2; echo "$1" >> "$SCRATCH/setup-failed"; }
+
+# Poll, do not sleep: <secs> <predicate...>
+until_ok() { local d=$(( $(date +%s) + $1 )); shift
+  while [ "$(date +%s)" -lt "$d" ]; do "$@" && return 0; sleep 0.1; done; return 1; }
+
+SCRATCH="$(mktemp -d /tmp/window-pills-test.XXXXXX)"
+SCRATCH="$(cd -P "$SCRATCH" && pwd)"
+SHIM="$SCRATCH/shim"; mkdir -p "$SHIM" "$SCRATCH/.local/bin" "$SCRATCH/.tmux"
+ln -s "$HOME/.tmux/plugins" "$SCRATCH/.tmux/plugins"
+# TPM finds its plugin list by reading ~/.tmux.conf, not the -f file: without
+# this link it loads nothing and the bar has no theme.
+ln -s "$CONF" "$SCRATCH/.tmux.conf"
+for s in claude-tmux-track claude-tmux-watch claude-tmux-name claude-tmux-manifest; do
+  ln -s "$HERE/$s" "$SCRATCH/.local/bin/$s"
+done
+export HOME="$SCRATCH" XDG_STATE_HOME="$SCRATCH/.local/state" \
+  XDG_DATA_HOME="$SCRATCH/.local/share" XDG_CONFIG_HOME="$SCRATCH/.config" \
+  SHELL=/bin/bash
+cleanup() { T kill-server 2>/dev/null; rm -rf "$SCRATCH"; }
+trap cleanup EXIT
+
+# The mock Claude: `/color C` appends an agent-color line to $MOCK_TRANSCRIPT,
+# as Claude Code 2.1.352 was measured doing (ADR 0017); `quit` exits. Built in
+# a mktemp -d, never a fixed /tmp name (prior art: BSD mktemp and XXXXXX.c).
+build_mock() { # <output-path>
+  local dir; dir="$(mktemp -d /tmp/window-pills-mock.XXXXXX)"
+  cat > "$dir/mock.c" <<'MOCKSRC'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(void) {
+  char line[4096];
+  const char *path = getenv("MOCK_TRANSCRIPT"), *sid = getenv("MOCK_SESSION_ID");
+  while (fgets(line, sizeof(line), stdin)) {
+    line[strcspn(line, "\n")] = '\0';
+    if (strncmp(line, "/color ", 7) == 0 && path && *path) {
+      FILE *f = fopen(path, "a");
+      if (!f) continue;
+      fprintf(f, "{\"type\":\"agent-color\",\"agentColor\":\"%s\",\"sessionId\":\"%s\"}\n",
+              line + 7, sid ? sid : "");
+      fclose(f);
+    } else if (strcmp(line, "quit") == 0) {
+      return 0;
+    }
+  }
+  return 0;
+}
+MOCKSRC
+  cc -o "$1" "$dir/mock.c" 2>/dev/null || {
+    rm -rf "$dir"; echo "cannot build mock claude (cc unavailable? see SDKROOT above)"; exit 1; }
+  rm -rf "$dir"
+}
+build_mock "$SHIM/2.1.999"
+
+T -f "$CONF" new-session -d -s pills -x 160 -y 30 -c "$SCRATCH" bash \
+  || { echo "could not start scratch server"; exit 1; }
+SOCKPATH="$(T display -p '#{socket_path}')"
+# The theme lands through TPM's run-shell, after new-session returns.
+theme_loaded() { [ -n "$(T show -gv @thm_sapphire 2>/dev/null)" ]; }
+until_ok 10 theme_loaded || { echo "theme never loaded: @thm_* empty"; exit 1; }
+thm() { T show -gv "@thm_$1"; }
+
+# ---------------------------------------------------------------------------
+# Reading a pill
+# ---------------------------------------------------------------------------
+pill() { # <pane> inactive|active — "number label", its window's two block colours
+  # Rendered against the WINDOW, as the bar is: a pane target would render the
+  # format as seen from that pane, whichever pane is active.
+  local fmt=window-status-format win
+  [ "$2" = active ] && fmt=window-status-current-format
+  win="$(T display -p -t "$1" '#{window_id}')"
+  T display -p -t "$win" "#{T:$fmt}" | grep -o 'bg=#[0-9a-fA-F]\{6\}' \
+    | sed 's/bg=//' | head -2 | paste -sd' ' -
+}
+number_of() { pill "$1" "$2" | cut -d' ' -f1; }
+label_of()  { pill "$1" "$2" | cut -d' ' -f2; }
+
+# ---------------------------------------------------------------------------
+# Making conversations
+# ---------------------------------------------------------------------------
+transcript_of() { printf '%s' "$SCRATCH/.claude/projects/-scratch/$1.jsonl"; }
+is_mock() { [ "$(T display -p -t "$1" '#{pane_current_command}')" = 2.1.999 ]; }
+track() { # <pane> <uuid> — the SessionStart hook, run as Claude runs it
+  local tr; tr="$(transcript_of "$2")"
+  printf '{"session_id":"%s","transcript_path":"%s","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' \
+    "$2" "$tr" "$SCRATCH" \
+    | TMUX="$SOCKPATH,0,0" TMUX_PANE="$1" PATH="$SHIM:$PATH" "$HERE/claude-tmux-track" >/dev/null
+}
+claude_in() { # <pane> — start a conversation in a shell pane (it outlives Claude)
+  # One conversation per pane, so the pane id names it (a counter would not
+  # survive the $(…) subshells these run in).
+  local uuid tr
+  uuid="$(printf '14000000-0000-4000-8000-%012d' "${1#%}")"
+  tr="$(transcript_of "$uuid")"; mkdir -p "$(dirname "$tr")"
+  T send-keys -t "$1" "PATH=$SHIM:\$PATH MOCK_TRANSCRIPT=$tr MOCK_SESSION_ID=$uuid 2.1.999" Enter
+  until_ok 5 is_mock "$1" || setup_fail "the mock Claude runs in $1"
+  track "$1" "$uuid"
+}
+conversation() { # [colour] — a new window holding a conversation; prints its pane id
+  local pane
+  pane="$(T new-window -d -P -F '#{pane_id}' -t pills -c "$SCRATCH" bash)"
+  claude_in "$pane"
+  [ $# -gt 0 ] && colour "$pane" "$1"
+  printf '%s\n' "$pane"
+}
+in_claude() { T send-keys -t "$1" -l "$2"; T send-keys -t "$1" Enter; }
+pill_moved() { [ "$(pill "$1" inactive)" != "$2" ]; }
+colour() { # <pane> <colour> — typed into Claude, read back by the watcher
+  local before; before="$(pill "$1" inactive)"
+  in_claude "$1" "/color $2"
+  # The watcher polls about once a second. Wait until the pill changes, or
+  # long enough that it plainly will not (a refused colour must not move it).
+  until_ok 4 pill_moved "$1" "$before" || true
+}
+
+expect_eq() { # <desc> <want> <got>
+  if [ -n "$2" ] && [ "$2" = "$3" ]; then ok; else
+    fail "$1"; printf '        want: %s\n        got:  %s\n' "$2" "$3"
+  fi
+}
+expect_ne() { # <desc> <a> <b>
+  if [ -n "$2" ] && [ -n "$3" ] && [ "$2" != "$3" ]; then ok; else
+    fail "$1"; printf '        both: %s | %s\n' "$2" "$3"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+t_allowed_colour_is_worn() {
+  local plain blue
+  plain="$(conversation)"
+  blue="$(conversation blue)"
+  expect_eq "an uncoloured conversation's pill is orange" "$(thm peach)" "$(number_of "$plain" inactive)"
+  expect_eq "a blue conversation's pill is blue" "$(thm blue)" "$(number_of "$blue" inactive)"
+}
+
+t_every_allowed_colour_is_worn() {
+  # Claude's names map to the theme's: cyan is the theme's sky.
+  local c want pane
+  for c in green:green pink:pink cyan:sky; do
+    pane="$(conversation "${c%%:*}")"
+    want="$(thm "${c#*:}")"
+    expect_eq "a ${c%%:*} conversation's pill is ${c#*:}" "$want" "$(number_of "$pane" inactive)"
+  done
+}
+
+t_active_pill_is_two_shades_of_its_colour() {
+  # As yellow|peach is today: lit, two-tone, and still the conversation's own
+  # colour, so the focused window stands out without changing what it says.
+  local plain c pane hue num lab
+  plain="$(conversation)"
+  for c in blue green pink cyan; do
+    pane="$(conversation "$c")"
+    hue="$(number_of "$pane" inactive)"
+    num="$(number_of "$pane" active)"; lab="$(label_of "$pane" active)"
+    expect_eq "an active $c pill's label wears its colour" "$hue" "$lab"
+    expect_ne "an active $c pill's number is a second shade" "$num" "$lab"
+    expect_ne "an active $c pill's number lights up from the idle one" "$num" "$hue"
+    expect_ne "an active $c pill is not the uncoloured one" \
+      "$(pill "$plain" active)" "$(pill "$pane" active)"
+  done
+}
+
+t_active_blue_and_cyan_differ() {
+  # They share a number shade (sapphire), so the label is what tells them apart.
+  local blue cyan
+  blue="$(conversation blue)"; cyan="$(conversation cyan)"
+  expect_ne "active blue and cyan pills differ" "$(pill "$blue" active)" "$(pill "$cyan" active)"
+}
+
+t_refused_colour_is_orange() {
+  # red, yellow, purple and orange mean other things on a pill (an alarm, no
+  # conversation, no colour), so a conversation wearing one shows orange, as
+  # an uncoloured one does. Each starts blue, so the pill visibly moving back
+  # proves the refused colour was read, not merely never seen.
+  local plain c pane
+  plain="$(conversation)"
+  for c in red yellow purple orange; do
+    pane="$(conversation blue)"
+    colour "$pane" "$c"
+    expect_eq "a $c conversation's pill is orange" \
+      "$(pill "$plain" inactive)" "$(pill "$pane" inactive)"
+    expect_eq "an active $c conversation's pill is yellow|peach" \
+      "$(pill "$plain" active)" "$(pill "$pane" active)"
+  done
+}
+
+t_pill_follows_the_active_pane() {
+  # Two conversations split in one window: the pill wears the colour of the
+  # pane tmux calls active, the same pane its Claude detector looks at.
+  local left right
+  left="$(conversation blue)"
+  right="$(T split-window -P -F '#{pane_id}' -t "$left" -c "$SCRATCH" bash)"
+  claude_in "$right"
+  colour "$right" pink
+  expect_eq "the pill wears the active (pink) conversation's colour" \
+    "$(thm pink)" "$(number_of "$right" inactive)"
+  T select-pane -t "$left"
+  expect_eq "selecting the blue pane turns the pill blue" \
+    "$(thm blue)" "$(number_of "$left" inactive)"
+  expect_eq "and its active look follows too" \
+    "$(thm blue)" "$(label_of "$left" active)"
+  T select-pane -t "$right"
+  expect_eq "selecting the pink pane again turns it back" \
+    "$(thm pink)" "$(number_of "$right" inactive)"
+}
+
+t_windows_without_a_conversation_are_unchanged() {
+  local shell
+  shell="$(T new-window -d -P -F '#{pane_id}' -t pills -c "$SCRATCH" bash)"
+  expect_eq "a shell window's pill is today's" "$(thm subtext_0) $(thm surface_0)" "$(pill "$shell" inactive)"
+  expect_eq "an active shell window's pill is today's mauve|lavender" \
+    "$(thm mauve) $(thm lavender)" "$(pill "$shell" active)"
+}
+
+not_mock() { ! is_mock "$1"; }
+t_colour_left_behind_by_a_dead_claude_is_not_worn() {
+  # kill -9 skips every exit hook, so the conversation's colour is left on
+  # the pane under the shell that ran Claude. The pill must look at what runs
+  # in the pane, not at what was once stamped on it (ADR 0016).
+  local pane shell
+  shell="$(T new-window -d -P -F '#{pane_id}' -t pills -c "$SCRATCH" bash)"
+  pane="$(conversation green)"
+  expect_eq "setup: the conversation wears green" "$(thm green)" "$(number_of "$pane" inactive)"
+  pkill -9 -P "$(T display -p -t "$pane" '#{pane_pid}')" 2.1.999
+  until_ok 5 not_mock "$pane" || fail "setup: the mock Claude died"
+  expect_eq "the shell left behind wears a shell window's pill" \
+    "$(pill "$shell" inactive)" "$(pill "$pane" inactive)"
+  expect_eq "and its active look is a shell window's too" \
+    "$(pill "$shell" active)" "$(pill "$pane" active)"
+}
+
+t_allowed_colour_is_worn
+t_windows_without_a_conversation_are_unchanged
+t_colour_left_behind_by_a_dead_claude_is_not_worn
+t_pill_follows_the_active_pane
+t_every_allowed_colour_is_worn
+t_active_pill_is_two_shades_of_its_colour
+t_active_blue_and_cyan_differ
+t_refused_colour_is_orange
+
+[ -f "$SCRATCH/setup-failed" ] && FAIL=$((FAIL + $(wc -l < "$SCRATCH/setup-failed")))
+printf '%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
