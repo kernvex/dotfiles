@@ -49,7 +49,8 @@ The watcher, one per tmux server:
                          the pane's foreground is still Claude (ADR 0016).
   - acts on a CHANGE of value, never on a value merely being there: a new
     handle goes through claude-tmux-name --from-claude (the collision rule,
-    the window rename, the push-back); a new colour goes to colour_changed().
+    the window rename, the push-back); a new colour is read back into its
+    group: see "The colour read back" below.
     Claude re-appends unchanged values after turns, which therefore do
     nothing, and a window renamed from tmux is never reverted by a stale line.
   - takes what a transcript held when its conversation started (new, resumed
@@ -89,6 +90,31 @@ bar. The watcher is the one place that types it in, as `/color <name>`:
     $CLAUDE_TMUX_COLOUR_TIMEOUT seconds (10). It is typed at most twice in
     one *your turn*, then a tmux message says it was not confirmed, and it
     waits for the next.
+
+The colour read back. A colour has two ends, so a `/color` typed by hand
+inside a conversation comes back into its group (Watcher.colour_changed):
+  - in a grouped conversation, an allowed colour (blue, green, pink, cyan)
+    becomes the group's colour, stored at once, before the poll's pushes;
+    the other members are then owed it and follow at their next *your turn*;
+  - `/color default` takes the group's colour off, and every other member
+    that wears a colour is reset with `/color default` at its next *your
+    turn*: the group's colour is cleared for all of it, prompt bars too. (A
+    colour taken off from tmux, `prefix G`, types nothing: only a clear typed
+    in Claude resets the others);
+  - a refused colour (red, yellow, purple, orange: the store says so) leaves
+    the group's colour alone; a tmux message says why, and the conversation
+    is put back at its next *your turn*, to the group's colour, or with
+    `/color default` when the group has none;
+  - in an ungrouped conversation nothing is stored and nothing typed: the
+    colour is that conversation's own;
+  - what this watcher typed is never read back as a hand colour: each colour
+    typed is remembered until the transcript shows it (or for 30 s, or three
+    push timeouts), so its own push seen a poll late, after the group changed
+    again, does nothing. A watcher that starts over a conversation already
+    followed by one that died reads everything since its start as new; a
+    colour equal to the pane's @claude_colour stamp is one the dead watcher
+    already acted on, and is not read back. (One push the dead watcher typed
+    but did not live to read is taken for a hand colour.)
 """
 import fcntl
 import hashlib
@@ -207,16 +233,14 @@ def is_claude_strict(command):
     return command[:1].isdigit()
 
 
-def colour_changed(pane, old, new):
-    """Seam: Claude's end of the conversation colour changed.
+def own_window():
+    """How long a colour typed here is expected back in the transcript."""
+    return max(30.0, 3 * push_timeout())
 
-    `old` and `new` are raw agent-color values: None when the transcript never
-    had one, "default" after `/color default`, else Claude's colour name. The
-    pane's @claude_colour stamp is already updated when this is called.
-    Called on changes only, never for the baseline reading. Nothing is acted
-    on here yet: the group read-back (a hand colour becomes the group's, a
-    refused one is put back) belongs here.
-    """
+
+def stamped(colour):
+    """A raw agent-color as @claude_colour holds it: empty for none or reset."""
+    return "" if colour in (None, "default") else colour
 
 
 def can_type(tmux, pane):
@@ -246,6 +270,10 @@ class Watcher:
         self.panes = {}      # pane id -> Followed
         self.children = []   # running claude-tmux-name processes
         self.pushes = {}     # pane id -> Push, for a colour owed
+        self.typed = {}      # pane id -> [(colour, until)]: typed here, not yet read back
+        self.resets = {}     # pane id -> Reset: /color default owed
+        self.seen = {}       # pane id -> Pane, as this poll's list-panes gave it
+        self.renames = {}    # pane id -> handle whose push-back is owed
         self.groups = GroupColours()
 
     def tmux(self, *args):
@@ -260,17 +288,17 @@ class Watcher:
         fmt = SEP.join(["#{pane_id}", "#{pane_current_command}",
                         "#{@claude_transcript}", "#{@claude_transcript_base}",
                         "#{session_name}", "#{session_path}", "#{@claude_state}",
-                        "#{pane_in_mode}"])
+                        "#{pane_in_mode}", "#{@claude_colour}"])
         out = self.tmux("list-panes", "-a", "-F", fmt)
         if out.returncode != 0:
             return None
         found = {}
         for row in out.stdout.splitlines():
             fields = row.split(SEP)
-            if len(fields) == 8 and fields[2] and is_claude(fields[1]):
+            if len(fields) == 9 and fields[2] and is_claude(fields[1]):
                 base = int(fields[3]) if fields[3].isdigit() else None
                 found[fields[0]] = Pane(fields[2], base, fields[1], fields[4], fields[5],
-                                        fields[6], fields[7] == "1")
+                                        fields[6], fields[7] == "1", fields[8])
         return found
 
     def stamp(self, pane, option, value):
@@ -286,9 +314,14 @@ class Watcher:
         for pane in list(self.panes):
             if pane not in conversations:
                 self.drop(pane)
+        self.seen = conversations
         for pane, info in conversations.items():
             path, base = info.transcript, info.base
             followed = self.panes.get(pane)
+            # A pane this watcher has never followed, read from its baseline:
+            # if a watcher before this one died, everything since is read as
+            # new, though that one acted on it. Its stamp says what it saw.
+            inherited = info.stamp if followed is None else None
             if followed is None or followed.path != path:
                 followed = self.panes[pane] = Followed(path, base)
                 self.stamp(pane, "@claude_handle", followed.handle)
@@ -301,7 +334,8 @@ class Watcher:
             if colour is not None and colour != followed.colour:
                 old, followed.colour = followed.colour, colour
                 self.stamp_colour(pane, colour)
-                colour_changed(pane, old, colour)
+                if inherited is None or inherited != stamped(colour):
+                    self.colour_changed(pane, info, old, colour)
         # Pushed only once every transcript is read and every change acted on,
         # and the groups read after that: whatever colour_changed made of a
         # change (a group recoloured from a conversation) is what is pushed.
@@ -318,6 +352,16 @@ class Watcher:
                 push.new_turn()     # owed still: tried afresh at the next turn
             return
         want = self.groups.colour_of(info.session, info.session_path)
+        reset = self.resets.get(pane)
+        if reset is not None:
+            # Owed while the group still has no colour, the session is still
+            # in it, and the conversation wears a colour. A hand colour
+            # typed since cancels it (colour_changed).
+            if want is not None or followed.colour in (None, "default") \
+                    or self.groups.group_of(info.session, info.session_path) != reset.group:
+                del self.resets[pane]
+            else:
+                want = "default"
         if want is None or followed.colour == want:
             self.pushes.pop(pane, None)     # nothing owed, or verified
             return
@@ -336,8 +380,68 @@ class Watcher:
             return                  # tried again at the next poll
         self.tmux("send-keys", "-t", pane, "-l", "/color " + want)
         self.tmux("send-keys", "-t", pane, "Enter")
+        self.typed.setdefault(pane, []).append((want, time.monotonic() + own_window()))
         push.tries += 1
         push.waiting_until = time.monotonic() + push_timeout()
+
+    def colour_changed(self, pane, info, old, new):
+        """Claude's end of the conversation colour changed: read it back.
+
+        `old` and `new` are raw agent-color values: None when the transcript
+        never had one, "default" after `/color default`, else Claude's colour
+        name. The pane's @claude_colour stamp is already updated. Called on
+        changes only, never for the baseline reading, and before the poll's
+        pushes, so what is stored here is what the same poll pushes.
+
+        A colour this watcher typed is its own, not a hand colour. In a
+        grouped conversation an allowed colour becomes the group's colour
+        (the others follow at their turn); `default` clears it, and every
+        other member still wearing it is reset at its turn; a refused colour
+        leaves the group alone, says why, and the conversation is put back
+        at its turn (to the group's colour, or to none when it has none). In
+        an ungrouped conversation nothing is stored. Old values do not count.
+        """
+        if self.own_colour(pane, new):
+            return
+        self.groups.refresh()
+        group = self.groups.group_of(info.session, info.session_path)
+        if group is None:
+            return                  # ungrouped: the colour is the conversation's own
+        current = self.groups.colour_of(info.session, info.session_path)
+        self.resets.pop(pane, None)
+        if new == "default":
+            if current is None or self.groups.set_colour(group, "none")[0] != 0:
+                return              # nothing to clear (a replay, or a reset of ours)
+            # Every other member is reset, not only those already wearing it:
+            # a push of the old colour may still be on its way to one.
+            for other in self.panes:
+                seen = self.seen.get(other)
+                if other != pane and seen is not None \
+                        and self.groups.group_of(seen.session, seen.session_path) == group:
+                    self.resets[other] = Reset(group)
+            return
+        if new == current:
+            return
+        rc, reason = self.groups.set_colour(group, new)
+        if rc == 2:
+            # Refused: the push puts it back to the group's colour; with none,
+            # it is reset.
+            if current is None:
+                self.resets[pane] = Reset(group)
+            self.tmux("display-message", "-t", pane, "claude-tmux: %s; %s goes back to %s"
+                      % (reason, info.session, current or "no colour"))
+
+    def own_colour(self, pane, colour):
+        """Whether `colour` is one this watcher typed into the pane, not yet read back."""
+        now = time.monotonic()
+        typed = [t for t in self.typed.get(pane, []) if t[1] > now]
+        for i, (value, _) in enumerate(typed):
+            if value == colour:
+                del typed[i]
+                self.typed[pane] = typed
+                return True
+        self.typed[pane] = typed
+        return False
 
     def drop(self, pane):
         """Stop following a pane whose Claude left (exit, suspend, crash).
@@ -348,7 +452,8 @@ class Watcher:
         replay renames already acted on. Fails quietly if the pane is gone.
         """
         followed = self.panes.pop(pane)
-        self.pushes.pop(pane, None)
+        for owed in (self.pushes, self.typed, self.resets, self.renames):
+            owed.pop(pane, None)
         try:
             size = os.stat(followed.path).st_size
         except OSError:
@@ -369,10 +474,12 @@ class Watcher:
 class Pane:
     """One conversation pane, as list-panes gave it this poll."""
 
-    def __init__(self, transcript, base, command, session, session_path, state, in_mode):
+    def __init__(self, transcript, base, command, session, session_path, state, in_mode,
+                 stamp):
         self.transcript, self.base, self.command = transcript, base, command
         self.session, self.session_path, self.state = session, session_path, state
         self.in_mode = in_mode      # copy mode (or another): keys would go to it
+        self.stamp = stamp          # @claude_colour as the poll found it
 
 
 class Push:
@@ -388,6 +495,14 @@ class Push:
         self.said = False
 
 
+class Reset:
+    """`/color default` owed to a conversation in a group with no colour: the
+    group's colour was cleared, or a refused hand colour is put back."""
+
+    def __init__(self, group):
+        self.group = group
+
+
 class GroupColours:
     """The colour wanted for each session, from the sessionizer's groups.
 
@@ -401,10 +516,11 @@ class GroupColours:
         self.path = None
         self.seen = ()
         self.members = {}   # (session name, directory without a trailing /) -> colour
+        self.groups = {}    # (session name, directory without a trailing /) -> group
 
     def refresh(self):
         if not os.access(STORE, os.X_OK):
-            self.members = {}
+            self.members, self.groups = {}, {}
             return
         if self.path is None:
             out = self._store("groups", "path")
@@ -419,17 +535,40 @@ class GroupColours:
         if seen == self.seen:
             return
         out = self._store("groups", "coloured")
-        if out is None:
+        listed = self._store("groups", "list")
+        if out is None or listed is None:
             return                  # try again at the next poll
         self.seen = seen
-        self.members = {}
+        self.members, self.groups = {}, {}
         for row in out.splitlines():
             fields = row.split("\t")
             if len(fields) == 3:
                 self.members.setdefault((fields[1], fields[2].rstrip("/")), fields[0])
+        for row in listed.splitlines():
+            fields = row.split("\t")
+            if len(fields) == 3:
+                self.groups.setdefault((fields[1], fields[2].rstrip("/")), fields[0])
 
     def colour_of(self, session, path):
         return self.members.get((session, path.rstrip("/")))
+
+    def group_of(self, session, path):
+        return self.groups.get((session, path.rstrip("/")))
+
+    def set_colour(self, group, colour):
+        """Give the group a colour (or none): (exit status, the store's reason).
+
+        Exit 2 is a colour a group may not carry. Read again at once, so the
+        poll's pushes see it.
+        """
+        try:
+            out = subprocess.run([STORE, "groups", "colour", group, colour],
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return 1, ""
+        self.refresh()
+        return out.returncode, out.stderr.strip().replace("tmux-sessionizer-store: ", "", 1)
 
     @staticmethod
     def _store(*args):

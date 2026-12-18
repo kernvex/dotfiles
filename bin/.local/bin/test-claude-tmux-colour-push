@@ -127,6 +127,7 @@ cat > "$WORK/bin/mock.c" <<'EOF'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 static char state[32] = "your-turn", colour[64] = "";
 static int dialog = 0;
 #define RULE "\033[38;5;244m────────────────────────────────────────\033[39m"
@@ -176,6 +177,7 @@ int main(void) {
     } else if (strcmp(line, "dialog") == 0) {
       dialog = 1;
     } else if (strncmp(line, "/color ", 7) == 0) {
+      if (getenv("MOCK_SLOW")) sleep(3);   /* a slow write: seen a poll late */
       if (!deaf && strcmp(state, "your-turn") == 0) {
         snprintf(colour, sizeof colour, "%s", line + 7);
         append_colour();
@@ -385,8 +387,128 @@ in_claude "$G" close
 if until_ok 4 pushed "$G_LOG" pink; then ok
 else bad "once the dialog is closed, the colour is pushed" "received: [$(cat "$G_LOG")]"; fi
 
+# ==========================================================================
+# Read back (ticket 16): a /color typed by hand in a grouped conversation is
+# the group's colour, and the others follow at their turn; `default` clears
+# it for all; a refused colour is put back, with a message saying why; an
+# ungrouped conversation's colour is its own
+# ==========================================================================
+# A real client, so that a tmux message is shown, and logged, at all.
+script -q /dev/null tmux -L "$SOCK" attach -t host >/dev/null 2>&1 &
+have_client() { [ -n "$(T list-clients -F '#{client_name}' 2>/dev/null)" ]; }
+until_ok 10 have_client || bad "setup: a client is attached" "clients: none"
+messages() { T show-messages | grep ' message: ' || true; }
+group_is()  { [ "$(S groups colour "$1" 2>/dev/null)" = "$2" ]; }
+uncoloured() { ! S groups colour "$1" >/dev/null 2>&1; }
+n_of() { pushes "$1" | grep -c $'\t/color '"$2"'$'; }   # <log> <colour>
+
+session cup
+session pot
+S groups join tea cup "$FIX/cup" >/dev/null
+S groups join tea pot "$FIX/pot" >/dev/null
+S groups colour tea blue >/dev/null
+K="$(conversation 11 cup)"; K_LOG="$(log_of 11)" K_TR="$(tr_of 11)"
+L="$(conversation 12 pot)"; L_LOG="$(log_of 12)" L_TR="$(tr_of 12)"
+M="$(conversation 13 pot)"; M_LOG="$(log_of 13)" M_TR="$(tr_of 13)"
+for t in "$K_TR" "$L_TR" "$M_TR"; do until_ok 3 wears blue "$t" || bad "setup: tea starts blue" "$t: [$(cat "$t")]"; done
+work "$M" "$M_LOG"
+in_claude "$K" "/color green"
+if until_ok 3 group_is tea green; then ok
+else bad "a hand /color in a grouped conversation becomes the group's colour" "tea: [$(S groups colour tea)]"; fi
+if until_ok 3 pushed "$L_LOG" green; then ok
+else bad "another member at its turn follows" "received: [$(cat "$L_LOG")]"; fi
+sleep 1.5
+check "a member that is working is sent nothing yet" "" "$(pushes "$M_LOG" | grep green)"
+done_turn "$M"
+if until_ok 3 pushed "$M_LOG" green; then ok
+else bad "and follows when its turn comes" "received: [$(cat "$M_LOG")]"; fi
+check "the conversation the colour was typed in is not put back" "1 0" \
+  "$(n_of "$K_LOG" green) $(n_of "$K_LOG" blue | sed 's/^1$/0/')"
+
+# The watcher's own push is never read back as a hand colour: here it is
+# written a poll late, after the group has changed colour in the meantime.
+N="$(conversation 14 pot MOCK_SLOW=1)"; N_LOG="$(log_of 14)" N_TR="$(tr_of 14)"
+until_ok 4 pushed "$N_LOG" green || bad "setup: N is pushed green" "received: [$(cat "$N_LOG")]"
+S groups colour tea pink >/dev/null
+until_ok 6 wears green "$N_TR" || bad "setup: N's slow green lands" "transcript: [$(cat "$N_TR" 2>/dev/null)]"
+sleep 2
+if group_is tea pink; then ok
+else bad "the watcher's own push, seen late, is not taken for a hand colour" "tea: [$(S groups colour tea)]"; fi
+if until_ok 8 pushed "$N_LOG" pink; then ok
+else bad "and the conversation is pushed the group's new colour" "received: [$(cat "$N_LOG")]"; fi
+for l in "$K_LOG" "$L_LOG" "$M_LOG"; do until_ok 3 pushed "$l" pink || bad "setup: tea is pink" "$l: [$(cat "$l")]"; done
+for t in "$K_TR" "$L_TR" "$M_TR" "$N_TR"; do until_ok 6 wears pink "$t" || bad "setup: tea wears pink" "$t: [$(cat "$t")]"; done
+sleep 1.5   # and the watcher has read it
+
+# A watcher that dies and starts again reads every colour since each
+# conversation started as new. The ones it pushed itself are not hand colours.
+work "$M" "$M_LOG"
+pkill -f "claude-tmux-watch --run $SOCKPATH\$"
+until_ok 5 no_watcher || bad "setup: the watcher is gone" "watchers: $(watchers)"
+S groups colour tea cyan >/dev/null
+TMUX="$SOCKPATH,0,0" "$HERE/claude-tmux-watch" --ensure
+until_ok 5 pushed "$K_LOG" cyan || bad "setup: a new watcher pushes cyan" "received: [$(cat "$K_LOG")]"
+sleep 2
+if group_is tea cyan; then ok
+else bad "a restarted watcher does not read its own old pushes back into the group" "tea: [$(S groups colour tea)]"; fi
+done_turn "$M"
+until_ok 4 pushed "$M_LOG" cyan || bad "setup: M is cyan" "received: [$(cat "$M_LOG")]"
+until_ok 8 pushed "$N_LOG" cyan || bad "setup: N is cyan" "received: [$(cat "$N_LOG")]"
+
+# /color default clears the group's colour for all of it: the members still
+# wearing it are reset at their turn, once each.
+in_claude "$K" "/color default"
+if until_ok 3 uncoloured tea; then ok
+else bad "a hand /color default clears the group's colour" "tea: [$(S groups colour tea)]"; fi
+for l in "$L_LOG" "$M_LOG"; do
+  if until_ok 3 pushed "$l" default; then ok
+  else bad "a member still wearing it is reset with /color default" "received: [$(cat "$l")]"; fi
+done
+until_ok 8 pushed "$N_LOG" default || bad "N is reset too" "received: [$(cat "$N_LOG")]"
+sleep 2
+check "each is reset once, and the one that typed it not at all" "1 1 1 1" \
+  "$(n_of "$K_LOG" default) $(n_of "$L_LOG" default) $(n_of "$M_LOG" default) $(n_of "$N_LOG" default)"
+if uncoloured tea; then ok; else bad "and the group stays without a colour" "tea: [$(S groups colour tea)]"; fi
+
+# A refused colour typed by hand leaves the group alone, puts the conversation
+# back at its turn, and says why. With no group colour, back is no colour.
+in_claude "$K" "/color red"
+sleep 1.5
+if uncoloured tea; then ok; else bad "a refused colour leaves a group with no colour without one" "tea: [$(S groups colour tea)]"; fi
+if until_ok 3 pushed "$K_LOG" default; then ok
+else bad "and the conversation is put back to no colour" "received: [$(cat "$K_LOG")]"; fi
+said_red() { messages | grep -q 'red is not a group colour.*cup'; }
+if until_ok 3 said_red; then ok
+else bad "with a tmux message saying why" "messages: [$(messages | tail -3)]"; fi
+S groups colour tea blue >/dev/null
+for l in "$K_LOG" "$L_LOG"; do until_ok 3 pushed "$l" blue || bad "setup: tea is blue again" "$l: [$(cat "$l")]"; done
+blues="$(n_of "$L_LOG" blue)"
+in_claude "$L" "/color purple"
+sleep 1.5
+if group_is tea blue; then ok; else bad "a refused colour leaves the group's colour alone" "tea: [$(S groups colour tea)]"; fi
+put_back() { [ "$(n_of "$L_LOG" blue)" -gt "$blues" ] && wears blue "$L_TR"; }
+if until_ok 3 put_back; then ok
+else bad "and the conversation is put back to it" "received: [$(cat "$L_LOG")]"; fi
+said_purple() { messages | grep -q 'purple is not a group colour.*pot'; }
+if until_ok 3 said_purple; then ok
+else bad "saying why" "messages: [$(messages | tail -3)]"; fi
+
+# Ungrouped: a hand colour is the conversation's own. Nothing stored, nothing
+# typed, no message.
+session jug
+U="$(conversation 15 jug)"; U_LOG="$(log_of 15)" U_TR="$(tr_of 15)"
+groups_before="$(S groups list)"
+in_claude "$U" "/color green"
+in_claude "$U" "/color red"
+sleep 2.5
+check "an ungrouped conversation's hand colour stores nothing" "$groups_before" "$(S groups list)"
+check "and nothing is typed into it" "2" "$(n_pushes "$U_LOG")"
+if wears red "$U_TR"; then ok; else bad "it keeps its own colour, refused or not" "transcript: [$(cat "$U_TR")]"; fi
+check "and no message is shown for it" "" "$(messages | grep jug)"
+
 never_off_turn "nothing is ever typed into a conversation that is not at its turn" \
-  "$A_LOG" "$B_LOG" "$C_LOG" "$D_LOG" "$E_LOG" "$F_LOG" "$G_LOG" "$H_LOG"
+  "$A_LOG" "$B_LOG" "$C_LOG" "$D_LOG" "$E_LOG" "$F_LOG" "$G_LOG" "$H_LOG" \
+  "$K_LOG" "$L_LOG" "$M_LOG" "$N_LOG" "$U_LOG"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
