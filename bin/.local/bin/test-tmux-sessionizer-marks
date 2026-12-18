@@ -208,6 +208,9 @@ start_picker() { # [extra config]  -> sets RUN, RC
   until_ok 15 listed
 }
 listed()   { T capture-pane -p -t "$RUN" 2>/dev/null | grep -q 'dirs/zinc'; }
+# Every row up to the preview's box (its top corner, its side, its bottom corner),
+# and the escapes that colour the box: only the list is read.
+list_half() { perl -CSD -pe 's/(?:\e\[[0-9;:]*m)*[\x{256D}\x{2502}\x{2570}].*//'; }
 finished() { [ -s "$RC" ]; }
 open_still() { sleep 1; ! finished && T capture-pane -p -t "$RUN" >/dev/null 2>&1; }
 leave() { # <key>
@@ -220,7 +223,7 @@ quit() { leave Escape; }
 # gutter. fzf lists from the prompt outwards, so a row's place is its distance
 # from the prompt line, whichever way the picker faces.
 rows() {
-  T capture-pane -p -t "$RUN" 2>/dev/null | awk '
+  T capture-pane -p -t "$RUN" 2>/dev/null | list_half | awk '
     /^>( |$)/ { prompt = NR }
     { text[NR] = $0 }
     END {
@@ -235,12 +238,12 @@ rows() {
 has_rows() { [ "$(rows)" = "$1" ]; }
 are_rows() { # <test name> <rows>
   if until_ok 5 has_rows "$2"; then ok; else bad "$1" "rows: [$(rows)]"; fi; }
-query()    { T capture-pane -p -t "$RUN" 2>/dev/null | sed -n 's/^> \{0,1\}//p' | head -1 | sed 's/ *$//'; }
+query()    { T capture-pane -p -t "$RUN" 2>/dev/null | list_half | sed -n 's/^> \{0,1\}//p' | head -1 | sed 's/ *$//'; }
 queried()  { [ "$(query)" = "$1" ]; }
 # One row as tmux would draw it, escapes and all. fzf draws a gutter before every
 # row; the row the cursor is on wears a background there, the others do not.
-row_drawn() { T capture-pane -e -p -t "$RUN" 2>/dev/null | grep -F -- "$1" | head -1; }
-pointed()   { T capture-pane -e -p -t "$RUN" 2>/dev/null | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌ //; s/ *$//'; }
+row_drawn() { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -F -- "$1" | head -1; }
+pointed()   { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌ //; s/ *$//'; }
 pointing()  { [ "$(pointed)" = "$1" ]; }
 # What a row is dressed in: its escapes alone, in order. Compared, never spelled:
 # how dim "dimmed" is will be tuned by eye.
