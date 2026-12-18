@@ -3,7 +3,7 @@
 #
 #   ./test-claude-tmux     exit 0 = pass
 #
-# Two seams, per the spec:
+# Seams, per the specs:
 #   1. A real scratch tmux server on a private socket with a scratch $HOME —
 #      every script driven through its production entry point (hook JSON on
 #      stdin, tmux-hook invocation, keybinding invocation). Claude is mocked
@@ -11,12 +11,20 @@
 #      detector matches it, same as the real version-numbered binary) that
 #      answers /rename by emitting the OSC 2 title escape.
 #   2. The pure --resolve-name seam: text in, text out, no tmux (Task 2).
+#   3. The transcript reader, claude-tmux-watch --read: transcript text in,
+#      (handle, colour) out, over lines captured from a real Claude Code
+#      (test-fixtures/claude-code-2.1.352). It is the read path ADR 0017 rests
+#      on, so a misread of a real line must fail here first.
 #
 # EXIT STATUS IS ASSERTED, not just output — same lesson test-tmux-open-url's
 # header records.
 set -uo pipefail
 
-HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve the FILE's link, not just its directory: run from ~/.local/bin, where
+# stow links this suite, a directory-only resolve would test the live copies
+# and find no fixtures (test-tmux-sessionizer-config does the same).
+HERE="$(cd -P "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+FIXTURES="$HERE/../../../test-fixtures/claude-code-2.1.352"
 SOCK="claude-tmux-test-$$"
 PASS=0; FAIL=0
 
@@ -31,6 +39,10 @@ assert_eq() { # <desc> <want> <got>
   fi
 }
 
+# Poll, do not sleep: <secs> <predicate...>
+until_ok() { local d=$(( $(date +%s) + $1 )); shift
+  while [ "$(date +%s)" -lt "$d" ]; do "$@" && return 0; sleep 0.1; done; return 1; }
+
 assert_exit() { # <desc> <want-code> <got-code>
   if [ "$2" -eq "$3" ]; then ok; else
     fail "$1 (exit)"; printf '        want exit %s, got %s\n' "$2" "$3"
@@ -38,23 +50,57 @@ assert_exit() { # <desc> <want-code> <got-code>
 }
 
 build_mock() { # <output-path> answer|deaf — compile a mock claude binary
-  local out="$1" mode="$2" src answers
-  src="$(mktemp /tmp/claude-tmux-mock.XXXXXX.c)"
+  # The answering mock does what Claude 2.1.352 was measured doing (01's
+  # findings, test-fixtures/claude-code-2.1.352): `/rename X` sets the pane
+  # title (OSC 2) and appends custom-title then agent-name to its transcript;
+  # `/color C` appends agent-color; `turn` stands for a model turn after
+  # which Claude re-appends the block with the current values. The
+  # transcript is $MOCK_TRANSCRIPT, created on first write, as Claude does
+  # (it does not exist yet at SessionStart). The deaf mock answers nothing.
+  local out="$1" mode="$2" dir answers
+  # mktemp -d, not mktemp /tmp/…XXXXXX.c: BSD mktemp only replaces TRAILING
+  # X's, so that made one literal shared file, and a failed build (or two
+  # suites at once) left it behind to break every later run.
+  dir="$(mktemp -d /tmp/claude-tmux-mock.XXXXXX)"
   if [ "$mode" = answer ]; then
     answers=1
   else
     answers=0
   fi
-  cat > "$src" <<MOCKSRC
+  cat > "$dir/mock.c" <<MOCKSRC
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+static char name[1024] = "", colour[64] = "";
+static void append(const char *type, const char *key, const char *value) {
+  const char *path = getenv("MOCK_TRANSCRIPT");
+  const char *sid = getenv("MOCK_SESSION_ID");
+  FILE *f;
+  if (!path || !*path) return;
+  if (!(f = fopen(path, "a"))) return;
+  fprintf(f, "{\"type\":\"%s\",\"%s\":\"%s\",\"sessionId\":\"%s\"}\n",
+          type, key, value, sid ? sid : "");
+  fclose(f);
+}
 int main(void) {
   char line[4096];
   while (fgets(line, sizeof(line), stdin)) {
     line[strcspn(line, "\n")] = '\0';
     if ($answers && strncmp(line, "/rename ", 8) == 0) {
-      printf("\033]2;%s\033\\\\", line + 8);
+      snprintf(name, sizeof(name), "%s", line + 8);
+      append("custom-title", "customTitle", name);
+      append("agent-name", "agentName", name);
+      printf("\033]2;%s\033\\\\", name);
       fflush(stdout);
+    } else if ($answers && strncmp(line, "/color ", 7) == 0) {
+      snprintf(colour, sizeof(colour), "%s", line + 7);
+      append("agent-color", "agentColor", colour);
+    } else if ($answers && strcmp(line, "turn") == 0) {
+      if (*name) {
+        append("custom-title", "customTitle", name);
+        append("agent-name", "agentName", name);
+      }
+      if (*colour) append("agent-color", "agentColor", colour);
     } else if (strcmp(line, "quit") == 0) {
       return 0;
     }
@@ -62,9 +108,9 @@ int main(void) {
   return 0;
 }
 MOCKSRC
-  cc -o "$out" "$src" 2>/dev/null || {
-    echo "cannot build mock claude at $out (cc unavailable?)" >&2; exit 1; }
-  rm -f "$src"
+  cc -o "$out" "$dir/mock.c" 2>/dev/null || {
+    rm -rf "$dir"; echo "cannot build mock claude at $out (cc unavailable?)" >&2; exit 1; }
+  rm -rf "$dir"
   chmod +x "$out"
 }
 
@@ -88,6 +134,7 @@ setup() {
   # to resolve under the scratch HOME too.
   mkdir -p "$SCRATCH/.local/bin"
   ln -sf "$HERE/claude-tmux-name" "$SCRATCH/.local/bin/claude-tmux-name"
+  ln -sf "$HERE/claude-tmux-watch" "$SCRATCH/.local/bin/claude-tmux-watch"
   T kill-server 2>/dev/null; sleep 0.2
   T -f /dev/null new-session -d -s main -x 120 -y 30 bash || {
     echo "cannot start scratch server"; exit 1; }
@@ -101,13 +148,21 @@ teardown() {
 }
 
 # Run a SUT the way production runs it: scratch HOME, scratch server.
+# XDG_STATE_HOME too: new state (the watcher's claim) goes there, and a
+# value inherited from the caller would land it in the real ~/.local/state.
 sut() { # <script> [args...] — reads stdin
-  HOME="$SCRATCH" TMUX="$SOCKPATH,0,0" TMUX_PANE="${SUT_PANE:-}" \
+  HOME="$SCRATCH" XDG_STATE_HOME="$SCRATCH/.local/state" \
+    TMUX="$SOCKPATH,0,0" TMUX_PANE="${SUT_PANE:-}" \
     PATH="$SHIM:$PATH" "$HERE/$@"
 }
 
-hook_json() { # <uuid> <cwd>
-  printf '{"session_id":"%s","cwd":"%s","hook_event_name":"SessionStart"}' "$1" "$2"
+hook_json() { # <uuid> <cwd> [transcript_path]
+  if [ $# -ge 3 ]; then
+    printf '{"session_id":"%s","transcript_path":"%s","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' \
+      "$1" "$3" "$2"
+  else
+    printf '{"session_id":"%s","cwd":"%s","hook_event_name":"SessionStart"}' "$1" "$2"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -273,6 +328,9 @@ new_claude_window() { # <win-name> — window running the mock, returns pane id
   T display -p -t "main:$1" '#{pane_id}'
 }
 
+window_is() { [ "$(T display -p -t "$1" '#{window_name}')" = "$2" ]; }
+title_is()  { [ "$(T display -p -t "$1" '#{pane_title}')" = "$2" ]; }
+
 t_name_pushes_window_name_as_title() {
   local pane code
   pane="$(new_claude_window pushme)"
@@ -305,6 +363,34 @@ t_name_suffixes_and_renames_on_collision() {
     "$(T display -p -t "$pane" '#{window_name}')"
   assert_eq "title matches the suffixed name" "depwork-2" \
     "$(T display -p -t "$pane" '#{pane_title}')"
+}
+
+t_name_pushes_in_a_split_window() {
+  local pane code
+  # A shell split beside Claude: the window has two panes, and the names
+  # taken by its own panes are excluded by a list that now spans lines.
+  pane="$(new_claude_window splitpush)"
+  T split-window -t "$pane" -c "$SCRATCH" bash
+  T rename-window -t "$pane" splitname
+  SUT_PANE="$pane" sut claude-tmux-name --from-hook "main:splitname"; code=$?
+  assert_exit "delivery in a split window exits 0" 0 "$code"
+  if until_ok 3 title_is "$pane" splitname; then ok; else
+    fail "prefix , pushes the name in a split window"
+  fi
+}
+
+t_name_pushes_before_any_log_exists() {
+  local pane log="$SCRATCH/.local/state/claude-tmux/sessions.log" code
+  # A machine where no conversation has started yet has no sessions.log.
+  mv "$log" "$log.kept" 2>/dev/null
+  pane="$(new_claude_window nolog)"
+  T rename-window -t "$pane" firstname
+  SUT_PANE="$pane" sut claude-tmux-name --from-hook "main:firstname"; code=$?
+  assert_exit "delivery with no log exits 0" 0 "$code"
+  if until_ok 3 title_is "$pane" firstname; then ok; else
+    fail "prefix , pushes before any session has been logged"
+  fi
+  mv "$log.kept" "$log" 2>/dev/null
 }
 
 t_name_no_claude_pane_is_noop() {
@@ -649,6 +735,383 @@ t_resolve_empty_fails() {
 }
 
 # ---------------------------------------------------------------------------
+# claude-tmux-watch --read (Seam 2: transcript text in, handle and colour out)
+# ---------------------------------------------------------------------------
+# Output is "<handle>\t<colour>": the newest custom-title and the newest
+# agent-color, each empty when the transcript has none. Lines are taken from
+# the real capture by number, so a test says which real lines it feeds.
+TITLES="$FIXTURES/transcript/title-and-colour-lines.jsonl"
+lines() { sed -n "$1p" "$TITLES"; }          # <sed range> of the real capture
+read_transcript() { "$HERE/claude-tmux-watch" --read; }
+
+t_read_newest_wins_over_reappends() {
+  local out code
+  # Renamed teapot-alpha and coloured cyan, then the block re-appended five
+  # times after model turns: still the one value.
+  out="$(lines 1,18 | read_transcript)"; code=$?
+  assert_exit "reader exits 0" 0 "$code"
+  assert_eq "re-appended blocks read as the one value" "$(printf 'teapot-alpha\tcyan')" "$out"
+  # The whole capture: renamed teapot-beta and /color default later on.
+  assert_eq "the newest rename and colour win" "$(printf 'teapot-beta\tdefault')" \
+    "$(read_transcript < "$TITLES")"
+  # Handle and colour are newest independently: a rename after a colour
+  # does not take the colour with it.
+  assert_eq "a newer rename keeps the older colour" "$(printf 'teapot-beta\tcyan')" \
+    "$(lines 1,19 | read_transcript)"
+}
+
+t_read_default_is_a_reset() {
+  # cyan, then /color default: the conversation no longer wears cyan, and
+  # the reset is reported as such, not as "never coloured".
+  assert_eq "default replaces the earlier colour" "$(printf 'teapot-beta\tdefault')" \
+    "$(lines '1,3p;19,21' | read_transcript)"
+}
+
+t_read_custom_title_is_the_handle() {
+  # /rename writes custom-title and agent-name together; the handle is read
+  # from custom-title alone. Line 20 is a real agent-name for a different
+  # name, placed after the custom-title: it must not become the handle.
+  assert_eq "custom-title and agent-name together give the handle once" \
+    "$(printf 'teapot-alpha\t')" "$(lines 1,2 | read_transcript)"
+  assert_eq "agent-name is not read as the handle" "$(printf 'teapot-alpha\t')" \
+    "$(lines '1p;20' | read_transcript)"
+  # Claude's own automatic title is ai-title, never a rename.
+  assert_eq "an automatic title is not a handle" "$(printf '\t')" \
+    "$(read_transcript < "$FIXTURES/transcript/ai-title-line.jsonl")"
+}
+
+t_read_no_entries() {
+  local out code
+  out="$(printf '' | read_transcript)"; code=$?
+  assert_exit "reader of an empty transcript exits 0" 0 "$code"
+  assert_eq "empty transcript gives no handle and no colour" "$(printf '\t')" "$out"
+  # A message that merely quotes a title line is conversation text, not a
+  # rename: transcripts of work on this very code are full of them.
+  local quoted
+  quoted="$(lines 19 | python3 -c 'import json,sys; print(json.dumps({"type":"user","message":{"role":"user","content":sys.stdin.read()}}, separators=(",",":")))')"
+  assert_eq "a quoted title line inside a message is not a rename" "$(printf 'teapot-alpha\tcyan')" \
+    "$( { lines 1,3; printf '%s\n' "$quoted"; } | read_transcript)"
+}
+
+t_read_truncated_last_line() {
+  local cut
+  # Claude is mid-write: the newest line stops inside its value.
+  cut="$(lines 19 | cut -c1-46)"
+  case "$cut" in *'"customTitle":"teapot-b'*) ;; *)
+    fail "truncation fixture cuts inside the value"; printf '        got: %s\n' "$cut";;
+  esac
+  assert_eq "a truncated last line is not read" "$(printf 'teapot-alpha\tcyan')" \
+    "$( { lines 1,18; printf '%s' "$cut"; } | read_transcript)"
+}
+
+# ---------------------------------------------------------------------------
+# Handles both ways: claude-tmux-watch follows transcripts (Seam 1)
+# ---------------------------------------------------------------------------
+# A conversation as production makes one: the mock runs in a window, and its
+# SessionStart hook input (carrying transcript_path, which does not exist yet)
+# goes through claude-tmux-track, which starts the watcher.
+conversation() { # <session-uuid> — prints the pane id
+  # The window is left unnamed (automatic-rename on), as a plain `claude`
+  # starts: a window named up front would have track push that name into
+  # Claude, which is the tmux end's business, not the watcher's.
+  local uuid="$1" pane tr
+  tr="$(transcript_of "$uuid")"
+  mkdir -p "$(dirname "$tr")"
+  pane="$(T new-window -P -F '#{pane_id}' -t main -c "$SCRATCH" \
+    "PATH=$SHIM:$PATH MOCK_TRANSCRIPT=$tr MOCK_SESSION_ID=$uuid 2.1.999")"
+  until_ok 3 is_mock "$pane"
+  hook_json "$uuid" "$SCRATCH" "$tr" | SUT_PANE="$pane" sut claude-tmux-track >/dev/null
+  printf '%s\n' "$pane"
+}
+is_mock() { [ "$(T display -p -t "$1" '#{pane_current_command}')" = 2.1.999 ]; }
+transcript_of() { printf '%s' "$SCRATCH/.claude/projects/-scratch/$1.jsonl"; }
+in_claude() { # <pane> <line> — type a line into the conversation, as a user would
+  T send-keys -t "$1" -l "$2"; T send-keys -t "$1" Enter
+}
+
+t_watch_rename_in_claude_renames_window() {
+  local pane
+  pane="$(conversation 13000000-0000-4000-8000-000000000001)"
+  in_claude "$pane" "/rename teapot-gamma"
+  if until_ok 3 window_is "$pane" teapot-gamma; then ok; else
+    fail "/rename in Claude renames its window within about two seconds"
+    printf '        got: %s\n' "$(T display -p -t "$pane" '#{window_name}')"
+  fi
+  assert_eq "a /rename never touches the session name" "main" \
+    "$(T display -p -t "$pane" '#{session_name}')"
+}
+
+newest_handle() { # <uuid> — Claude's end, read back the production way
+  "$HERE/claude-tmux-watch" --read < "$(transcript_of "$1")" | cut -f1
+}
+
+t_watch_colliding_rename_walks_and_pushes_back() {
+  local pane uuid=13000000-0000-4000-8000-000000000002
+  # Another window in the same directory already holds the handle.
+  T new-window -t main -n kettle -c "$SCRATCH" bash
+  pane="$(conversation "$uuid")"
+  in_claude "$pane" "/rename kettle"
+  if until_ok 3 window_is "$pane" kettle-2; then ok; else
+    fail "a colliding /rename walks the window to -2"
+    printf '        got: %s\n' "$(T display -p -t "$pane" '#{window_name}')"
+  fi
+  if until_ok 5 title_is "$pane" kettle-2; then ok; else
+    fail "the resolved name is pushed back into Claude"
+    printf '        got title: %s\n' "$(T display -p -t "$pane" '#{pane_title}')"
+  fi
+  assert_eq "Claude's end now holds the resolved name" kettle-2 "$(newest_handle "$uuid")"
+  assert_eq "the window holding the handle keeps it" kettle \
+    "$(T list-windows -t main -F '#{window_name}' | grep -x kettle)"
+}
+
+t_watch_sanitised_rename_is_pushed_back() {
+  local pane uuid=13000000-0000-4000-8000-000000000003
+  pane="$(conversation "$uuid")"
+  in_claude "$pane" "/rename spout fix"
+  if until_ok 3 window_is "$pane" spout-fix; then ok; else
+    fail "a /rename is sanitised for the window as tmux names are"
+    printf '        got: %s\n' "$(T display -p -t "$pane" '#{window_name}')"
+  fi
+  if until_ok 5 title_is "$pane" spout-fix; then ok; else
+    fail "the sanitised name is pushed back so both ends match"
+  fi
+}
+
+titles_written() { # <uuid> — how many custom-title lines Claude has written
+  grep -c '"type":"custom-title"' "$(transcript_of "$1")" 2>/dev/null || echo 0
+}
+settled() { # <uuid> <count> — the count holds steady for two watcher polls
+  [ "$(titles_written "$1")" = "$2" ] || return 1
+  sleep 2.5
+  [ "$(titles_written "$1")" = "$2" ]
+}
+production_rename_hook() { # as .tmux.conf sets it, aimed at the code under test
+  T set-hook -g after-rename-window \
+    "run-shell -b \"HOME='$SCRATCH' XDG_STATE_HOME='$SCRATCH/.local/state' PATH='$SHIM:$PATH' '$HERE/claude-tmux-name' --from-hook '#{session_name}:#{window_index}'\""
+}
+
+t_watch_prefix_comma_still_pushes() {
+  local pane uuid=13000000-0000-4000-8000-000000000004
+  production_rename_hook
+  pane="$(conversation "$uuid")"
+  T rename-window -t "$pane" infuser       # what prefix , does
+  if until_ok 5 title_is "$pane" infuser; then ok; else
+    fail "prefix , still pushes the window name into Claude"
+  fi
+  # Claude writes the pushed name to its transcript; the watcher reads it
+  # back as Claude's end, finds the window already agrees, and does nothing.
+  if until_ok 5 settled "$uuid" 1; then ok; else
+    fail "the pushed name does not echo back and forth"
+    printf '        custom-title lines: %s\n' "$(titles_written "$uuid")"
+  fi
+  assert_eq "the window keeps the name typed in tmux" infuser \
+    "$(T display -p -t "$pane" '#{window_name}')"
+  T set-hook -gu after-rename-window
+}
+
+t_watch_rename_in_claude_does_not_echo() {
+  local pane uuid=13000000-0000-4000-8000-000000000005
+  production_rename_hook
+  pane="$(conversation "$uuid")"
+  in_claude "$pane" "/rename strainer"
+  if until_ok 3 window_is "$pane" strainer; then ok; else
+    fail "/rename in Claude renames its window with the tmux hook live"
+  fi
+  # The window rename fires after-rename-window; it must not push the same
+  # name back into Claude a second time.
+  if until_ok 5 settled "$uuid" 1; then ok; else
+    fail "a /rename in Claude is not pushed back by the tmux hook"
+    printf '        custom-title lines: %s\n' "$(titles_written "$uuid")"
+  fi
+  T set-hook -gu after-rename-window
+}
+
+t_watch_reappended_name_is_not_a_rename() {
+  local pane uuid=13000000-0000-4000-8000-000000000006
+  pane="$(conversation "$uuid")"
+  in_claude "$pane" "/rename cosy"
+  until_ok 3 window_is "$pane" cosy || fail "setup: /rename cosy reached the window"
+  # The window is renamed from tmux and that push never reaches Claude (no
+  # hook here). Claude then finishes a turn and re-appends its old block.
+  T rename-window -t "$pane" saucer
+  in_claude "$pane" turn
+  until_ok 3 settled "$uuid" 2
+  assert_eq "a re-appended old name does not revert the window" saucer \
+    "$(T display -p -t "$pane" '#{window_name}')"
+}
+
+t_watch_returning_claude_does_not_replay_old_renames() {
+  local pane keep uuid=13000000-0000-4000-8000-00000000000c tr
+  keep="$(conversation 13000000-0000-4000-8000-00000000000d)"   # keeps the watcher up
+  tr="$(transcript_of "$uuid")"
+  pane="$(T new-window -P -F '#{pane_id}' -t main -c "$SCRATCH" bash)"
+  T send-keys -t "$pane" "PATH=$SHIM:\$PATH MOCK_TRANSCRIPT=$tr 2.1.999" Enter
+  until_ok 3 is_mock "$pane"
+  hook_json "$uuid" "$SCRATCH" "$tr" | SUT_PANE="$pane" sut claude-tmux-track >/dev/null
+  in_claude "$pane" "/rename cosy"
+  until_ok 3 window_is "$pane" cosy || fail "setup: /rename cosy reached the window"
+  T rename-window -t "$pane" saucer
+  # Claude leaves the pane and comes back (suspended and resumed, or a new
+  # Claude whose SessionStart has not landed yet): the old stamps are still
+  # there, and the lines behind them were acted on long ago.
+  in_claude "$pane" quit
+  until_ok 3 is_shell "$pane"
+  sleep 1.5
+  T send-keys -t "$pane" "PATH=$SHIM:\$PATH MOCK_TRANSCRIPT=$tr 2.1.999" Enter
+  until_ok 3 is_mock "$pane"
+  sleep 2.5
+  assert_eq "a returning Claude does not replay a rename already acted on" saucer \
+    "$(T display -p -t "$pane" '#{window_name}')"
+  in_claude "$pane" quit; in_claude "$keep" quit
+}
+is_shell() { [ "$(T display -p -t "$1" '#{pane_current_command}')" = bash ]; }
+
+t_watch_rename_pins_the_name_under_the_shipped_format() {
+  local pane uuid=13000000-0000-4000-8000-00000000000e
+  # Under the shipped automatic-rename-format the window shows Claude's
+  # title, which can already read as the handle when the /rename lands. The
+  # watcher must still pin the name, as prefix , does, or the window drifts
+  # with Claude's next title. tmux's own option is what "pinned" means.
+  local fmt
+  fmt="$(sed -n "s/^set -g automatic-rename-format '\\(.*\\)'\$/\\1/p" \
+    "$HERE/../../../tmux/.tmux.conf")"
+  T set -g automatic-rename-format "$fmt"
+  pane="$(conversation "$uuid")"
+  # Turning automatic-rename on evaluates the name at once (with no client
+  # attached tmux would not do it again by itself): it reads the title.
+  T select-pane -t "$pane" -T kettle-lid
+  T set -w -t "$pane" automatic-rename on
+  until_ok 3 window_is "$pane" kettle-lid || fail "setup: the shipped format shows the title"
+  in_claude "$pane" "/rename kettle-lid"
+  sleep 2.5
+  assert_eq "a /rename pins the window name, automatic-rename off" 0 \
+    "$(T display -p -t "$pane" '#{automatic-rename}')"
+  assert_eq "the pinned name is the handle" kettle-lid \
+    "$(T display -p -t "$pane" '#{window_name}')"
+  T set -gu automatic-rename-format
+}
+
+t_watch_split_window_follows_its_first_conversation() {
+  local first second wid
+  # A window has one handle, the conversation of its lowest-index Claude
+  # pane, the one prefix , pushes into. A /rename in another conversation
+  # split beside it renames that conversation, not the window.
+  first="$(conversation 13000000-0000-4000-8000-00000000000f)"
+  wid="$(T display -p -t "$first" '#{window_id}')"
+  in_claude "$first" "/rename pot"
+  until_ok 3 window_is "$first" pot || fail "setup: /rename pot reached the window"
+  second="$(split_conversation "$wid" 13000000-0000-4000-8000-000000000010)"
+  in_claude "$second" "/rename cup"
+  sleep 2.5
+  assert_eq "a /rename in a second pane leaves the window's handle alone" pot \
+    "$(T display -p -t "$wid" '#{window_name}')"
+}
+split_conversation() { # <window-id> <uuid> — prints the new pane id
+  local tr pane
+  tr="$(transcript_of "$2")"
+  pane="$(T split-window -P -F '#{pane_id}' -t "$1" -c "$SCRATCH" \
+    "PATH=$SHIM:$PATH MOCK_TRANSCRIPT=$tr MOCK_SESSION_ID=$2 2.1.999")"
+  until_ok 3 is_mock "$pane"
+  hook_json "$2" "$SCRATCH" "$tr" | SUT_PANE="$pane" sut claude-tmux-track >/dev/null
+  printf '%s\n' "$pane"
+}
+
+# The conversation colour is stamped for other readers (the window pills read
+# it), so this one pane option is the interface under test, not an internal:
+# Claude's colour name, unset when there is none or it was reset.
+colour_of() { T show -pv -t "$1" @claude_colour 2>/dev/null; }
+colour_is() { [ "$(colour_of "$1")" = "$2" ]; }
+
+t_watch_stamps_the_conversation_colour() {
+  local pane uuid=13000000-0000-4000-8000-000000000007
+  pane="$(conversation "$uuid")"
+  assert_eq "a new conversation has no colour" "" "$(colour_of "$pane")"
+  in_claude "$pane" "/color cyan"
+  if until_ok 3 colour_is "$pane" cyan; then ok; else
+    fail "/color in Claude is stamped on its pane within about two seconds"
+  fi
+  in_claude "$pane" "/color default"
+  if until_ok 3 colour_is "$pane" ""; then ok; else
+    fail "/color default clears the stamped colour"
+    printf '        got: %s\n' "$(colour_of "$pane")"
+  fi
+}
+
+t_watch_resumed_colour_is_stamped_not_acted_on() {
+  local pane uuid=13000000-0000-4000-8000-000000000008 tr
+  # A resumed conversation: its transcript already holds a name and colour
+  # (real lines from the capture), and the window is named something else.
+  tr="$(transcript_of "$uuid")"; mkdir -p "$(dirname "$tr")"
+  sed -n 1,3p "$FIXTURES/transcript/title-and-colour-lines.jsonl" > "$tr"
+  pane="$(conversation "$uuid")"
+  T rename-window -t "$pane" lid
+  if until_ok 3 colour_is "$pane" cyan; then ok; else
+    fail "a resumed conversation's colour is stamped"
+  fi
+  sleep 1.5
+  assert_eq "a resumed conversation's old name does not rename the window" lid \
+    "$(T display -p -t "$pane" '#{window_name}')"
+}
+
+watchers() { pgrep -f "claude-tmux-watch --run $SOCKPATH\$" | grep -c . ; }
+watchers_are() { [ "$(watchers)" = "$1" ]; }
+no_watcher() { watchers_are 0; }
+
+t_watch_exits_when_no_conversation_remains() {
+  local pane uuid=13000000-0000-4000-8000-000000000009 tr
+  T kill-window -a -t main:0              # every earlier conversation ends
+  # Claude run inside a shell, so the pane outlives it, stamps and all: a
+  # crash or kill -9 leaves exactly this.
+  tr="$(transcript_of "$uuid")"
+  pane="$(T new-window -P -F '#{pane_id}' -t main -c "$SCRATCH" bash)"
+  T send-keys -t "$pane" "PATH=$SHIM:\$PATH MOCK_TRANSCRIPT=$tr 2.1.999" Enter
+  until_ok 3 is_mock "$pane"
+  hook_json "$uuid" "$SCRATCH" "$tr" | SUT_PANE="$pane" sut claude-tmux-track >/dev/null
+  until_ok 3 watchers_are 1 || fail "setup: the SessionStart hook started a watcher"
+  in_claude "$pane" quit
+  if until_ok 8 no_watcher; then ok; else
+    fail "the watcher exits when no conversation pane remains"
+  fi
+}
+
+t_watch_one_per_server_and_outlives_its_starter() {
+  local a b uuid=13000000-0000-4000-8000-00000000000a tr
+  until_ok 8 no_watcher || fail "setup: no watcher running"
+  # Conversation A's SessionStart hook runs inside A's pane, as Claude runs
+  # it there, and starts the watcher.
+  tr="$(transcript_of "$uuid")"
+  cat > "$SCRATCH/launch-a" <<LAUNCH
+#!/bin/sh
+printf '%s' '$(hook_json "$uuid" "$SCRATCH" "$tr")' |
+  HOME='$SCRATCH' XDG_STATE_HOME='$SCRATCH/.local/state' PATH='$SHIM:$PATH' '$HERE/claude-tmux-track'
+PATH='$SHIM:$PATH' MOCK_TRANSCRIPT='$tr' exec 2.1.999
+LAUNCH
+  chmod +x "$SCRATCH/launch-a"
+  a="$(T new-window -P -F '#{pane_id}' -t main -c "$SCRATCH" "$SCRATCH/launch-a")"
+  until_ok 3 watchers_are 1 || fail "setup: A's hook started a watcher"
+  b="$(conversation 13000000-0000-4000-8000-00000000000b)"
+  # Every further start asks again, some at once.
+  SUT_PANE="$b" sut claude-tmux-watch --ensure & SUT_PANE="$b" sut claude-tmux-watch --ensure &
+  SUT_PANE="$b" sut claude-tmux-watch --ensure; wait
+  sleep 1
+  assert_eq "one watcher per tmux server, however often it is started" 1 "$(watchers)"
+  # A ends with its window (SIGHUP to everything in it); B still needs one.
+  T kill-pane -t "$a"
+  in_claude "$b" "/rename trivet"
+  if until_ok 3 window_is "$b" trivet; then ok; else
+    fail "the watcher outlives the pane whose hook started it"
+  fi
+}
+
+t_watch_gone_with_the_server() {
+  [ "$(watchers)" -ge 1 ] || fail "setup: a watcher is running"
+  T kill-server
+  if until_ok 5 no_watcher; then ok; else
+    fail "no watcher outlives its tmux server"
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # claude-tmux-revive
 # ---------------------------------------------------------------------------
 typed_line() { # <pane> — last non-empty line of the pane's visible content
@@ -759,6 +1222,8 @@ main() {
   t_track_fail_open_on_held_lock
   t_name_pushes_window_name_as_title
   t_name_suffixes_and_renames_on_collision
+  t_name_pushes_in_a_split_window
+  t_name_pushes_before_any_log_exists
   t_name_no_claude_pane_is_noop
   t_name_unconfirmed_rename_fails
   t_track_kicks_push_for_named_window
@@ -774,11 +1239,31 @@ main() {
   t_resolve_sanitizes
   t_resolve_walks_suffixes
   t_resolve_empty_fails
+  t_read_newest_wins_over_reappends
+  t_read_default_is_a_reset
+  t_read_custom_title_is_the_handle
+  t_read_no_entries
+  t_read_truncated_last_line
+  t_watch_rename_in_claude_renames_window
+  t_watch_colliding_rename_walks_and_pushes_back
+  t_watch_sanitised_rename_is_pushed_back
+  t_watch_prefix_comma_still_pushes
+  t_watch_rename_in_claude_does_not_echo
+  t_watch_reappended_name_is_not_a_rename
+  t_watch_returning_claude_does_not_replay_old_renames
+  t_watch_rename_pins_the_name_under_the_shipped_format
+  t_watch_split_window_follows_its_first_conversation
+  t_watch_stamps_the_conversation_colour
+  t_watch_resumed_colour_is_stamped_not_acted_on
   t_revive_prefers_pane_option
   t_revive_types_manifest_uuid
   t_revive_guards_live_claude
   t_revive_falls_back_to_cwd
   t_revive_nothing_recorded
+  # Last: these end every conversation, and the final one the server.
+  t_watch_exits_when_no_conversation_remains
+  t_watch_one_per_server_and_outlives_its_starter
+  t_watch_gone_with_the_server
   printf '%d passed, %d failed\n' "$PASS" "$FAIL"
   [ "$FAIL" -eq 0 ]
 }
