@@ -41,6 +41,15 @@ whose foreground is not Claude as having no state, whatever was last written.
   AskUserQuestion prompt, or for a permission prompt being answered. Both were to be
   settled by logging every event while each state is triggered by hand, before
   anything is built on them. *Question* is dropped if it cannot be detected reliably.
+  **Measured on Claude Code 2.1.352, both are kept, each with a rule the first
+  draft did not have.** *Question* is a PreToolUse for AskUserQuestion, followed by
+  a PermissionRequest for the same tool, which must therefore read as *question*,
+  not *needs permission*. Approving a permission prompt fires no event at all, so
+  *needs permission* lasts until the approved tool finishes. And a subagent's events
+  carry its `agent_id` and arrive while the parent sits at *your turn*, so they
+  never set the conversation's state, except that a subagent's open permission
+  prompt shows the pane as *needs permission*. The spec's "Conversation state"
+  holds the measured transitions.
 - **Marks are reached by a bare digit, because Option+digit is spoken for.** The
   Karabiner profile maps Option+0–9 to window slots, so an Alt+digit binding inside
   the picker would never receive the key. A digit pressed while the search box is
