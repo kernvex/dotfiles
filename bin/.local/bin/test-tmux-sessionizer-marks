@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests for the sessionizer's marks: the store, `prefix M`, and the Marks section
-# and digit jump in the picker, with the REAL fzf.
+# Tests for the sessionizer's marks: the store, `prefix M`, and the Marks section,
+# digit jump and ctrl-o edit in the picker, with the REAL fzf.
 #
 #   ./test-tmux-sessionizer-marks                       the sessionizer the store's links lead to
 #   TMUX_SESSIONIZER=<path> ./test-tmux-sessionizer-marks    any other copy
@@ -34,8 +34,9 @@ fi
 SESSIONIZER="$(cd -P "$(dirname "$SESSIONIZER")" && pwd)/$(basename "$SESSIONIZER")"
 command -v fzf >/dev/null 2>&1 || { echo "SKIP: no fzf, which is the point of this file"; exit 0; }
 
-# Nobody's own config, state or fzf options get a say.
-unset TMUX TMUX_PANE FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND
+# Nobody's own config, state, fzf options or editor get a say. An inherited
+# EDITOR would put the real nvim, with its real config, in front of the picker.
+unset TMUX TMUX_PANE FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND EDITOR VISUAL
 export SHELL=/bin/sh
 
 SOCK="marks-e2e-$$-$RANDOM"
@@ -208,6 +209,9 @@ start_picker() { # [extra config]  -> sets RUN, RC
   until_ok 15 listed
 }
 listed()   { T capture-pane -p -t "$RUN" 2>/dev/null | grep -q 'dirs/zinc'; }
+# Every row up to the preview's box (its top corner, its side, its bottom corner),
+# and the escapes that colour the box: only the list is read.
+list_half() { perl -CSD -pe 's/(?:\e\[[0-9;:]*m)*[\x{256D}\x{2502}\x{2570}].*//'; }
 finished() { [ -s "$RC" ]; }
 open_still() { sleep 1; ! finished && T capture-pane -p -t "$RUN" >/dev/null 2>&1; }
 leave() { # <key>
@@ -220,7 +224,7 @@ quit() { leave Escape; }
 # gutter. fzf lists from the prompt outwards, so a row's place is its distance
 # from the prompt line, whichever way the picker faces.
 rows() {
-  T capture-pane -p -t "$RUN" 2>/dev/null | awk '
+  T capture-pane -p -t "$RUN" 2>/dev/null | list_half | awk '
     /^>( |$)/ { prompt = NR }
     { text[NR] = $0 }
     END {
@@ -235,12 +239,12 @@ rows() {
 has_rows() { [ "$(rows)" = "$1" ]; }
 are_rows() { # <test name> <rows>
   if until_ok 5 has_rows "$2"; then ok; else bad "$1" "rows: [$(rows)]"; fi; }
-query()    { T capture-pane -p -t "$RUN" 2>/dev/null | sed -n 's/^> \{0,1\}//p' | head -1 | sed 's/ *$//'; }
+query()    { T capture-pane -p -t "$RUN" 2>/dev/null | list_half | sed -n 's/^> \{0,1\}//p' | head -1 | sed 's/ *$//'; }
 queried()  { [ "$(query)" = "$1" ]; }
 # One row as tmux would draw it, escapes and all. fzf draws a gutter before every
 # row; the row the cursor is on wears a background there, the others do not.
-row_drawn() { T capture-pane -e -p -t "$RUN" 2>/dev/null | grep -F -- "$1" | head -1; }
-pointed()   { T capture-pane -e -p -t "$RUN" 2>/dev/null | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌ //; s/ *$//'; }
+row_drawn() { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -F -- "$1" | head -1; }
+pointed()   { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌ //; s/ *$//'; }
 pointing()  { [ "$(pointed)" = "$1" ]; }
 # What a row is dressed in: its escapes alone, in order. Compared, never spelled:
 # how dim "dimmed" is will be tuned by eye.
@@ -302,6 +306,217 @@ are_rows "with no marks there is no header" \
 T send-keys -t "$RUN" 1
 if until_ok 5 queried 1; then ok; else bad "with no marks a digit is typed" "query: [$(query)]"; fi
 quit
+
+# ==========================================================================
+# ctrl-o: the marks file in an editor, Harpoon's quick menu
+# ==========================================================================
+# NEVER THE REAL NVIM: it would load the user's config. The editor is a
+# stand-in that replaces the file it is given with $WORK/new-marks, the edit a
+# person would have made by hand. It writes down what it was handed, and whether
+# it had a terminal, because a real nvim on a pipe is no editor at all.
+mkdir -p "$WORK/editor"
+cat > "$WORK/editor/stand-in" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" > '$WORK/edited'
+if [ -t 0 ] && [ -t 1 ]; then on_tty=yes; else on_tty=no; fi
+echo "\$on_tty" > '$WORK/edited-on-tty'
+cat '$WORK/new-marks' > "\$1"
+EOF
+chmod +x "$WORK/editor/stand-in"
+T set-environment -g EDITOR "$WORK/editor/stand-in"
+footer_says() { T capture-pane -p -t "$RUN" 2>/dev/null | grep -qF "$1"; }
+edited_on_tty() { [ "$(cat "$WORK/edited-on-tty" 2>/dev/null)" = yes ]; }
+
+# Marks: 1 alpha, 2 host, 3 empty, 4 gamma. The hand edit moves gamma to 1 and
+# alpha to 3, and empties line 2, which unmarks host and leaves the number empty.
+printf 'alpha\t%s\nhost\t%s\n\ngamma\t%s\n' "$FIX/a" "$FIX/host" "$FIX/c" > "$MARKS"
+printf 'gamma\t%s\n\nalpha\t%s\n' "$FIX/c" "$FIX/a" > "$WORK/new-marks"
+start_picker
+if footer_says 'ctrl-o  edit marks'; then ok
+else bad "the footer names ctrl-o" "pane: [$(T capture-pane -p -t "$RUN" | grep -v '^ *$')]"; fi
+rm -f "$WORK/edited" "$WORK/edited-on-tty"
+T send-keys -t "$RUN" C-o
+if until_ok 10 edited_on_tty; then ok
+else bad "ctrl-o opens the editor on a terminal" "on a tty: [$(cat "$WORK/edited-on-tty" 2>/dev/null)]"; fi
+check "the editor is handed the marks file" "$MARKS" "$(cat "$WORK/edited" 2>/dev/null)"
+are_rows "after the edit the picker is back, the moved lines renumbered and the emptied one a gap" \
+  "Marks|1 [TMUX] gamma|2|3 [TMUX] alpha|[TMUX] beta|[TMUX] delta|$DIRS"
+leave 3
+if until_ok 10 on alpha; then ok; else bad "a digit jumps to the mark's new number" "client on: [$(current)]"; fi
+
+# --- Marks by hand from nothing: no file, no directory, no EDITOR ---
+# A store that has never been written has no directory yet, and the editor must
+# still be able to save. With EDITOR unset the editor is nvim, found on PATH,
+# which here is the stand-in again under that name. The PATH is the one given
+# to the tmux client that opens the window: a new pane takes PATH from the
+# client asking for it, and set-environment -g would be ignored, letting the
+# real nvim through.
+mkdir -p "$WORK/nvim-shim"
+ln -s "$WORK/editor/stand-in" "$WORK/nvim-shim/nvim"
+T set-environment -g -u EDITOR
+rm -f "$MARKS"; rmdir "$(dirname "$MARKS")"
+printf '\nbeta\t%s\n' "$FIX/b" > "$WORK/new-marks"
+PATH="$WORK/nvim-shim:$PATH" start_picker
+are_rows "with no marks file there is no Marks section" \
+  "[TMUX] alpha|[TMUX] beta|[TMUX] gamma|[TMUX] delta|$DIRS"
+if footer_says 'ctrl-o  edit marks'; then ok
+else bad "ctrl-o is offered before there is any mark" "pane: [$(T capture-pane -p -t "$RUN" | grep -v '^ *$')]"; fi
+rm -f "$WORK/edited" "$WORK/edited-on-tty"
+T send-keys -t "$RUN" C-o
+if until_ok 10 edited_on_tty; then ok
+else bad "with EDITOR unset, ctrl-o opens nvim" "on a tty: [$(cat "$WORK/edited-on-tty" 2>/dev/null)] pane: [$(T capture-pane -p -t "$RUN" 2>&1 | grep -v '^ *$')]"; fi
+are_rows "a mark written by hand into a new file is listed at its line" \
+  "Marks|1|2 [TMUX] beta|[TMUX] alpha|[TMUX] gamma|[TMUX] delta|$DIRS"
+quit
+
+# ==========================================================================
+# Resolving an entry: where a mark leads once its session is gone
+# ==========================================================================
+# Through the store's own command, as the picker calls it: from inside the scratch
+# server. Never bare: with TMUX unset, tmux would answer from the live server, and
+# a revival would open a session there.
+R() { TMUX="$(T display -p '#{socket_path}'),0,0" "$STORE" "$@"; }
+sessions() { T list-sessions -F '#{session_name} #{session_path}' | sort; }
+# Under the scratch home, so a message can say ~/work/… and stay short enough for
+# the status line it is shown on.
+W="$HOME/work"
+mkdir -p "$W/kept" "$W/elsewhere" "$W/clash"
+
+before="$(sessions)"
+out="$(R resolve alpha "$FIX/a" 2>"$WORK/err")"; rc=$?
+check "a live entry resolves to its session" "alpha" "$out"
+check "resolving a live entry exits 0" 0 "$rc"
+check "resolving a live entry opens nothing" "$before" "$(sessions)"
+check "a live entry is found with a trailing / on its directory" "alpha" "$(R resolve alpha "$FIX/a/" 2>/dev/null)"
+
+out="$(R resolve kept "$W/kept" 2>"$WORK/err")"; rc=$?
+check "an entry whose session is gone resolves to its name" "kept" "$out"
+check "reviving an entry exits 0" 0 "$rc"
+check "the session is reopened under its name, in its directory" "kept $W/kept" \
+  "$(T list-sessions -F '#{session_name} #{session_path}' | grep '^kept ')"
+check "a second resolve finds it live" "kept" "$(R resolve kept "$W/kept" 2>/dev/null)"
+check "and opens nothing more" 1 "$(T list-sessions -F '#S' | grep -c '^kept$')"
+T kill-session -t '=kept' 2>/dev/null
+
+T new-session -d -s clash -c "$W/elsewhere" "sleep 900"
+before="$(sessions)"
+out="$(R resolve clash "$W/clash" 2>"$WORK/err")"; rc=$?
+check "a name held by a session in another directory is refused" 1 "$rc"
+check "a refusal resolves to nothing" "" "$out"
+check "a clash names the directory the name is held in" 1 "$(grep -c '~/work/elsewhere' "$WORK/err")"
+check "a clash names the entry's own directory" 1 "$(grep -c '~/work/clash' "$WORK/err")"
+check "a clash opens nothing" "$before" "$(sessions)"
+
+out="$(R resolve gone "$W/gone" 2>"$WORK/err")"; rc=$?
+check "an entry whose directory is gone is refused, apart from a clash" 3 "$rc"
+check "a missing directory resolves to nothing" "" "$out"
+check "a missing directory is named" 1 "$(grep -c '~/work/gone' "$WORK/err")"
+check "a missing directory opens nothing" "$before" "$(sessions)"
+
+R resolve "" "$W/kept" >/dev/null 2>&1; check "an entry needs a name" 2 "$?"
+R resolve kept >/dev/null 2>&1; check "an entry needs a directory" 2 "$?"
+
+# --- In the picker: 1 live, 2 gone, 3 its name taken elsewhere, 4 its directory
+# gone, 5 the current session's name, in another directory ---
+mkdir -p "$(dirname "$MARKS")"
+printf '%s\t%s\n' alpha "$FIX/a" kept "$W/kept" clash "$W/clash" gone "$W/gone" host "$W/clash" > "$MARKS"
+marks_before="$(cat "$MARKS")"
+# A session the picker reopens is set up as one it opens from a directory is.
+printf 'touch %q\n' "$WORK/hydrated" > "$W/kept/.tmux-sessionizer"
+
+start_picker
+T send-keys -t "$RUN" 2
+if until_ok 10 on kept; then ok; else bad "a digit on a mark whose session is gone goes there" "client on: [$(current)]"; fi
+check "the session it goes to is reopened in the mark's directory" "kept $W/kept" \
+  "$(T list-sessions -F '#{session_name} #{session_path}' | grep '^kept ')"
+if until_ok 10 finished && [ "$(cat "$RC")" = 0 ]; then ok
+else bad "a revival closes the picker cleanly" "exit status: [$(cat "$RC" 2>/dev/null || echo none)]"; fi
+if until_ok 10 test -e "$WORK/hydrated"; then ok
+else bad "a reopened session sources its directory's .tmux-sessionizer" "no marker at $WORK/hydrated"; fi
+rm -f "$W/kept/.tmux-sessionizer"
+# Back to host first: a client whose session is killed is detached, and the outer
+# server goes with it.
+T switch-client -t '=host'; until_ok 5 on host
+T kill-session -t '=kept' 2>/dev/null
+
+# A refusal is said where the user is looking, changes nothing, and leaves the
+# picker open on the same query.
+unchanged() { # <test name>
+  if open_still && on host && queried "" && [ "$(sessions)" = "$before" ] && [ "$(cat "$MARKS")" = "$marks_before" ]; then ok
+  else bad "$1" "rc: [$(cat "$RC" 2>/dev/null)] on: [$(current)] query: [$(query)] marks: [$(cat "$MARKS")]"; fi; }
+said() { # <test name> <text>
+  if until_ok 5 toasted "$2"; then ok; else bad "$1" "screen: [$(OUTER capture-pane -p | grep -v '^ *$')]"; fi; }
+# A message stays up for display-time, so the one before is replaced first: a
+# refusal that says nothing must not pass on what an earlier one said.
+wipe() { T display-message -c "$(T list-clients -F '#{client_name}' | head -1)" "(no message)"; until_ok 5 toasted '(no message)'; }
+
+start_picker
+before="$(sessions)"
+wipe; T send-keys -t "$RUN" 3
+said "a digit on a mark whose name is taken elsewhere says where each is" \
+  'clash is already a session in ~/work/elsewhere, not ~/work/clash'
+unchanged "a refused jump opens nothing and leaves the picker as it was"
+wipe; T send-keys -t "$RUN" 5
+said "the current session's name in another directory is a clash too" \
+  "host is already a session in ${FIX/#$HOME/\~}/host, not ~/work/clash"
+unchanged "a clash with the current session opens nothing"
+wipe; T send-keys -t "$RUN" 4
+said "a digit on a mark whose directory is gone says so" '~/work/gone no longer exists'
+unchanged "a mark whose directory is gone is kept, and nothing is opened"
+quit
+
+# --- The rows: a mark with no session is listed by name and can be chosen; one
+# whose directory is gone says so ---
+start_picker
+are_rows "marks with no session are listed by name, a missing directory flagged" \
+  "Marks|1 [TMUX] alpha|2 kept|3 clash|4 gone (missing)|5 host|[TMUX] beta|[TMUX] gamma|[TMUX] delta|[TMUX] clash|$DIRS"
+if [ "$(dress '2 kept')" != "$(dress '1 [TMUX] alpha')" ] && [ "$(dress '2 kept')" != "$(dress '[TMUX] beta')" ]; then ok
+else bad "a mark with no session is drawn apart from live ones" "kept: [$(dress '2 kept')] alpha: [$(dress '1 [TMUX] alpha')]"; fi
+T send-keys -t "$RUN" -l "'kept"
+are_rows "a mark with no session is found by its name" "2 kept"
+T send-keys -t "$RUN" C-u
+until_ok 5 queried ""
+
+T send-keys -t "$RUN" Up Up Up Up
+until_ok 5 pointing "4 gone (missing)"
+wipe; T send-keys -t "$RUN" Enter
+said "Enter on a mark whose directory is gone says so" '~/work/gone no longer exists'
+unchanged "Enter on a mark whose directory is gone keeps it, and opens nothing"
+T send-keys -t "$RUN" Down
+until_ok 5 pointing "3 clash"
+wipe; T send-keys -t "$RUN" Enter
+said "Enter on a mark whose name is taken elsewhere says where each is" \
+  'clash is already a session in ~/work/elsewhere, not ~/work/clash'
+unchanged "Enter on a clash opens nothing"
+T send-keys -t "$RUN" Down
+if until_ok 5 pointing "2 kept"; then ok; else bad "the cursor reaches a mark with no session" "on: [$(pointed)]"; fi
+leave Enter
+if until_ok 10 on kept; then ok; else bad "Enter on a mark whose session is gone goes there" "client on: [$(current)]"; fi
+check "Enter reopens it in the mark's directory" "kept $W/kept" \
+  "$(T list-sessions -F '#{session_name} #{session_path}' | grep '^kept ')"
+T switch-client -t '=host'; until_ok 5 on host
+
+# --- A server restart: every session goes, the marks stay and still lead there ---
+listed_before="$(S marks list)"
+OUTER kill-server 2>/dev/null; T kill-server 2>/dev/null
+# A new socket name: reusing one races the server that is still dying on it.
+SOCK="$SOCK-restarted"
+T new-session -d -s host -c "$FIX/host" -x 160 -y 45 "sleep 900" \
+  || { echo "could not restart the scratch server"; exit 1; }
+T set -g status off
+T set -g display-time 30000
+OUTER new-session -d -x 160 -y 45 "tmux -L $SOCK attach -t host"
+until_ok 10 attached || { echo "FAIL: no client attached to the restarted server"; exit 1; }
+
+check "the marks outlive the server" "$listed_before" "$(S marks list)"
+start_picker
+are_rows "after a restart every mark is listed, none of them live" \
+  "Marks|1 alpha|2 kept|3 clash|4 gone (missing)|5 host|$DIRS"
+leave 1
+if until_ok 10 on alpha; then ok; else bad "after a restart a digit reopens its mark" "client on: [$(current)]"; fi
+check "after a restart the mark reopens in its directory" "alpha $FIX/a" \
+  "$(T list-sessions -F '#{session_name} #{session_path}' | grep '^alpha ')"
+check "after a restart the store resolves an entry" "clash" "$(R resolve clash "$W/clash" 2>/dev/null)"
 
 check "nothing was written in the repo" "$repo_before" \
   "$(git -C "$REPO" status --porcelain --untracked-files=all 2>/dev/null)"

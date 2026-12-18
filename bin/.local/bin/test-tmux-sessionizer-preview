@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# End-to-end tests for the sessionizer's preview, the panel beside its list, with
+# the REAL fzf; and for the popup the tmux bindings open it in.
+#
+#   ./test-tmux-sessionizer-preview                       the sessionizer beside this file
+#   TMUX_SESSIONIZER=<path> ./test-tmux-sessionizer-preview    any other copy
+#
+# exit 0 = pass
+#
+# TOLD WHERE THE SCRIPT LIVES because the sessionizer is a submodule: in a fresh
+# worktree its directory is empty, and the commit under test may exist only in a
+# checkout somewhere else. A path that leads nowhere FAILS rather than skips.
+#
+# SCRATCH SERVERS, NEVER THE LIVE ONE. The sessionizer calls a bare `tmux`, which
+# means "the server whose pane I am in", so it is only ever run from a pane of a
+# scratch server. An outer server holds a real client attached to each inner
+# one: the picker's size is the client's, and a popup without a client runs
+# nothing at all.
+#
+# WHAT IS READ IS THE SCREEN. The preview is whatever fzf draws inside the box
+# beside (or below) the list, so that box is what is read. Its lines are checked
+# for what they name and in which order, not for their exact spacing: ticket 04
+# puts a state on each of them.
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+HERE="$(dirname "$SELF")"
+REPO="$(cd -P "$HERE/../../.." && pwd)"
+SESSIONIZER="${TMUX_SESSIONIZER:-$HERE/tmux-sessionizer}"
+if [ ! -x "$SESSIONIZER" ]; then
+  echo "FAIL: no sessionizer at $SESSIONIZER — set TMUX_SESSIONIZER to the one under test" >&2
+  exit 1
+fi
+SESSIONIZER="$(cd -P "$(dirname "$SESSIONIZER")" && pwd)/$(basename "$SESSIONIZER")"
+CONF_TMUX="$REPO/tmux/.tmux.conf"
+[ -f "$CONF_TMUX" ] || { echo "FAIL: cannot find tmux.conf at $CONF_TMUX" >&2; exit 1; }
+for tool in fzf git perl; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "SKIP: no $tool"; exit 0; }
+done
+
+unset TMUX TMUX_PANE FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND
+unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME
+export SHELL=/bin/sh
+# The fixture repo is made and read here, so nobody's own git config gets a say.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+
+SOCK="preview-e2e-$$-$RANDOM"
+T()      { tmux -L "$SOCK" -f /dev/null "$@"; }
+OUTER()  { tmux -L "$SOCK-outer" -f /dev/null "$@"; }
+# The popup's server loads this checkout's tmux.conf, so its own name.
+P()      { tmux -L "$SOCK-conf" "$@"; }
+POUTER() { tmux -L "$SOCK-conf-outer" -f /dev/null "$@"; }
+# Under /tmp rather than $TMPDIR: the walked directories are shown in the list
+# beside the preview, and a long temporary path would be cut short there.
+WORK="$(mktemp -d /tmp/ts-preview.XXXXXX)"
+cleanup() {
+  OUTER kill-server 2>/dev/null; T kill-server 2>/dev/null
+  POUTER kill-server 2>/dev/null; P kill-server 2>/dev/null
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+ok()  { PASS=$((PASS + 1)); }
+bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n        %s\n' "$1" "$2"; }
+
+# Physical, because mktemp answers through a symlink (/tmp is /private/tmp here).
+WORK="$(cd -P "$WORK" && pwd)"
+FIX="$WORK/fix"
+WALK="$FIX/walk"
+CONF="$WORK/config/tmux-sessionizer/tmux-sessionizer.conf"
+mkdir -p "$FIX/plain" "$WALK/shelf/burette" "$WALK/alembic/src" "$WORK/home" "$(dirname "$CONF")"
+: > "$WALK/shelf/flask.txt"
+: > "$WALK/alembic/src/pipette.c"
+
+# A repo on a branch nobody would call theirs, with a commit and an untracked file.
+git -C "$WALK/alembic" init -q -b retort
+: > "$WALK/alembic/README"
+git -C "$WALK/alembic" add README
+git -C "$WALK/alembic" -c user.name=Tester -c user.email=tester@example.invalid commit -qm one
+: > "$WALK/alembic/notes.txt"
+
+until_ok() { local d=$(( $(date +%s) + $1 )); shift
+  while [ "$(date +%s)" -lt "$d" ]; do "$@" && return 0; sleep 0.1; done; return 1; }
+
+# ==========================================================================
+# The picker, run in a window, at a size of the test's choosing.
+# ==========================================================================
+T new-session -d -s host -c "$FIX/plain" -x 160 -y 40 "sleep 900" \
+  || { echo "could not start scratch server"; exit 1; }
+T set -g default-terminal tmux-256color
+T set -g status off
+OUTER new-session -d -x 160 -y 40 "tmux -L $SOCK attach -t host"
+OUTER set -g status off
+
+# A session with three windows, the middle one split in two. -n names a window
+# and stops tmux renaming it after whatever runs there.
+T new-session -d -s lab -c "$FIX/plain" -n bench "sleep 900"
+T new-window -d -t lab: -n fume "sleep 900"
+T split-window -d -t lab:fume "tail -f /dev/null"
+T new-window -d -t lab: -n scale "sleep 900"
+
+# Claude Code's native binary is named after its version, and that name is what
+# tmux reports as the pane's command. Only a binary of its own does that: a
+# script reports its interpreter, and a copy of a system one is killed on start.
+# On this Mac cc needs SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk.
+mkdir -p "$WORK/bin"
+printf '#include <unistd.h>\nint main(void) { for (;;) pause(); }\n' > "$WORK/bin/claude.c"
+cc -o "$WORK/bin/2.1.999" "$WORK/bin/claude.c" 2>"$WORK/bin/cc.err" \
+  || bad "a stand-in for Claude Code builds" "cc: [$(cat "$WORK/bin/cc.err")]"
+T new-session -d -s parlour -c "$FIX/plain" -n talk "'$WORK/bin/2.1.999'"
+T split-window -d -t parlour:talk "sleep 900"
+
+start_picker() { # stdin: extra configuration  -> sets RUN, RC, OUT
+  # PICKER_SHELL: the shell fzf runs the preview with, /bin/sh unless told.
+  { printf 'TS_SEARCH_PATHS=(%q)\n' "$WALK:2"; cat; } > "$CONF"
+  RC="$WORK/rc"; OUT="$WORK/out"; rm -f "$RC" "$OUT"
+  T switch-client -t host 2>/dev/null
+  RUN="$(T new-window -P -F '#{pane_id}' -t host: -c "$FIX/plain" \
+    "export SHELL='${PICKER_SHELL:-/bin/sh}' HOME='$WORK/home' XDG_CONFIG_HOME='$WORK/config' XDG_CACHE_HOME='$WORK/cache'; \
+     '$SESSIONIZER' 2> '$OUT'; echo \$? > '$RC'")"
+  until_ok 15 listed
+}
+screen()   { T capture-pane -p -t "$RUN" 2>/dev/null; }
+listed()   { screen | grep -q 'walk/shelf'; }
+finished() { [ -s "$RC" ]; }
+leave() { # <key>
+  T send-keys -t "$RUN" "$1"
+  if until_ok 10 finished && [ "$(cat "$RC")" = 0 ]; then ok
+  else bad "$1 leaves the picker cleanly" "exit status: [$(cat "$RC" 2>/dev/null || echo none)]"; fi; }
+quit() { leave Escape; }
+
+# The text inside the preview's box, one line per row, trailing blanks dropped.
+# The box is the only thing on screen drawn between two vertical bars.
+preview() {
+  screen | perl -CSD -ne 'print "$1\n" if /^.*?\x{2502} ?(.*?)\s*\x{2502}\s*$/' \
+    | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'
+}
+# Not grep -q: under pipefail, one that quits at its match takes the reader
+# before it down with SIGPIPE, and a match would read as a miss.
+shows()   { preview | grep -F -- "$1" >/dev/null; }
+# Put the cursor on one row by narrowing the list to it, and wait for the
+# preview to speak about that row.
+look_at() { # <query> <text the preview then shows>
+  T send-keys -t "$RUN" C-u
+  T send-keys -t "$RUN" -l "$1"
+  until_ok 10 shows "$2"
+}
+# Where a text is drawn: "<row> <column>", counted in characters from 1.
+at() { # <text>
+  screen | perl -CSD -ne 'BEGIN { $t = shift; utf8::decode($t) }
+    if ((my $c = index($_, $t)) >= 0) { print "$. ", $c + 1, "\n"; exit }' "$1"; }
+# Beside: the preview's text starts to the right of where the list's line ends.
+# Below: it is drawn on a later row, and not to the right of the list's line.
+beside() { # <list text> <preview text>
+  local l p; l=($(at "$1")) p=($(at "$2"))
+  [ ${#l[@]} -eq 2 ] && [ ${#p[@]} -eq 2 ] && [ "${p[1]}" -gt $(( ${l[1]} + ${#1} )) ]; }
+below() { # <list text> <preview text>
+  local l p; l=($(at "$1")) p=($(at "$2"))
+  [ ${#l[@]} -eq 2 ] && [ ${#p[@]} -eq 2 ] && [ "${p[0]}" -gt "${l[0]}" ] \
+    && [ "${p[1]}" -le $(( ${l[1]} + ${#1} )) ]; }
+
+# --------------------------------------------------------------------------
+# A live session: its windows by index and handle, the panes of a split one
+# beneath it.
+# --------------------------------------------------------------------------
+if start_picker </dev/null; then ok; else bad "the picker draws" "pane: [$(screen)]"; fi
+if look_at '^[TMUX] lab$' scale; then ok
+else bad "the preview speaks for the live session under the cursor" "preview: [$(preview)]"; fi
+
+P_LAB="$(preview)"
+nth_line() { printf '%s\n' "$P_LAB" | grep -n -- "$1" | head -1 | cut -d: -f1; }
+b="$(nth_line 'bench')" f="$(nth_line 'fume')" s="$(nth_line 'scale')"
+if [ -n "$b" ] && [ -n "$f" ] && [ -n "$s" ] && [ "$b" -lt "$f" ] && [ "$f" -lt "$s" ]; then ok
+else bad "every window is listed, in window order" "preview: [$P_LAB]"; fi
+for w in '0:bench' '1:fume' '2:scale'; do
+  if printf '%s\n' "$P_LAB" | grep -qE "(^|[^0-9])${w%%:*}[^0-9]+${w#*:}\$"; then ok
+  else bad "window ${w#*:} is listed by its index" "preview: [$P_LAB]"; fi
+done
+if [ -n "$b" ] && [ -n "$f" ] && [ $((f - b)) -eq 1 ]; then ok
+else bad "an unsplit window is one line" "preview: [$P_LAB]"; fi
+panes="$( [ -n "$f" ] && [ -n "$s" ] && printf '%s\n' "$P_LAB" | sed -n "$((f + 1)),$((s - 1))p")"
+if [ "$(printf '%s\n' "$panes" | grep -c .)" -eq 2 ] \
+   && printf '%s\n' "$panes" | grep -q sleep && printf '%s\n' "$panes" | grep -q tail; then ok
+else bad "a split window's two panes are listed beneath it" "beneath fume: [$panes]"; fi
+if [ -n "$s" ] && [ "$(printf '%s\n' "$P_LAB" | sed -n "$((s + 1)),\$p" | grep -c .)" -eq 0 ]; then ok
+else bad "the last window, unsplit, is one line too" "preview: [$P_LAB]"; fi
+
+if look_at '^[TMUX] parlour$' talk && shows claude; then ok
+else bad "a pane running Claude Code reads claude, not its version" "preview: [$(preview)]"; fi
+
+# --------------------------------------------------------------------------
+# Walked directories: a repo's branch and short status, a folder's contents.
+# --------------------------------------------------------------------------
+if look_at 'alembic$' retort; then ok
+else bad "the preview of a repo names its branch" "preview: [$(preview)]"; fi
+if shows notes.txt; then ok
+else bad "the preview of a repo lists what is uncommitted" "preview: [$(preview)]"; fi
+
+if look_at 'shelf$' flask.txt && shows burette; then ok
+else bad "the preview of a plain directory lists its contents" "preview: [$(preview)]"; fi
+
+# A folder inside a repo is not the repo: it is shown for what it holds.
+if look_at 'alembic/src$' pipette.c && ! shows retort; then ok
+else bad "the preview of a folder inside a repo lists its contents" "preview: [$(preview)]"; fi
+
+# --------------------------------------------------------------------------
+# Where the preview goes: beside the list, and below it once the picker is too
+# narrow for both side by side.
+# --------------------------------------------------------------------------
+look_at '^[TMUX] lab$' scale
+if beside '[TMUX] lab' scale && ! below '[TMUX] lab' scale; then ok
+else bad "on a wide picker the preview is beside the list" "pane: [$(screen)]"; fi
+# Its box starts where 55% of the 160 columns end, give or take its border.
+corner=($(at '╭'))
+if [ ${#corner[@]} -eq 2 ] && [ "${corner[1]}" -ge 84 ] && [ "${corner[1]}" -le 92 ]; then ok
+else bad "the preview takes the right 45% of a wide picker" "its box starts at column [${corner[1]:-none}] of 160"; fi
+quit
+
+# --------------------------------------------------------------------------
+# The same with a colour rule painting the rows, which is how the picker is
+# always run here, and with fish running the preview, as it does in the popup.
+# --------------------------------------------------------------------------
+for sh in /bin/sh "$(command -v fish)"; do
+  [ -x "$sh" ] || continue
+  PICKER_SHELL="$sh" start_picker <<'CONF'
+TS_COLOUR_RULES=("name:lab:blue" "path:/:orange")
+CONF
+  look_at '^[TMUX] lab$' scale
+  if [ "$(preview)" = "$P_LAB" ]; then ok
+  else bad "a painted row previews as a plain one, with $sh" "preview: [$(preview)], plain: [$P_LAB]"; fi
+  if look_at 'shelf$' flask.txt; then ok
+  else bad "a directory beside painted rows still previews, with $sh" "preview: [$(preview)]"; fi
+  quit
+done
+
+OUTER resize-window -t "$(OUTER list-windows -F '#{window_id}' | head -1)" -x 80 -y 40
+start_picker </dev/null
+look_at '^[TMUX] lab$' scale
+if below '[TMUX] lab' scale; then ok
+else bad "on a narrow picker the preview is below the list" "pane: [$(screen)]"; fi
+quit
+OUTER resize-window -t "$(OUTER list-windows -F '#{window_id}' | head -1)" -x 160 -y 40
+
+# --------------------------------------------------------------------------
+# A log kept on screen is printed to stdout, which in the preview is the panel.
+# --------------------------------------------------------------------------
+start_picker <<'CONF'
+TS_LOG=echo
+CONF
+look_at '^[TMUX] lab$' scale
+if ! shows 'tmux-sessionizer('; then ok
+else bad "a log kept on screen stays out of the preview" "preview: [$(preview)]"; fi
+quit
+
+# ==========================================================================
+# The popup, opened by both bindings in this checkout's tmux.conf.
+# ==========================================================================
+# HOME is a fixture: its .local/bin/tmux-sessionizer, which the bindings name,
+# records the size of the terminal it was given and exits. TPM is a no-op stub,
+# so no plugin runs here and nothing is cloned or restored.
+FAKE_HOME="$WORK/conf-home"
+SIZE="$WORK/popup-size"
+mkdir -p "$FAKE_HOME/.local/bin" "$FAKE_HOME/.tmux/plugins/tpm"
+printf '#!/bin/sh\n' > "$FAKE_HOME/.tmux/plugins/tpm/tpm"
+printf '#!/bin/sh\nstty size > %q\n' "$SIZE" > "$FAKE_HOME/.local/bin/tmux-sessionizer"
+chmod +x "$FAKE_HOME/.tmux/plugins/tpm/tpm" "$FAKE_HOME/.local/bin/tmux-sessionizer"
+
+HOME="$FAKE_HOME" P -f "$CONF_TMUX" new-session -d -s s1 -x 200 -y 50 'sleep 900' \
+  || { echo "could not start the scratch server with tmux.conf"; exit 1; }
+# The client is 200 by 50: the outer pane it is attached from.
+POUTER new-session -d -x 200 -y 50 "tmux -L $SOCK-conf attach -t s1"
+POUTER set -g status off
+have_client() { [ -n "$(P list-clients -F '#{client_name}' 2>/dev/null)" ]; }
+until_ok 10 have_client || { bad "a client attaches to the server with tmux.conf" "none did"; }
+sized() { [ -s "$SIZE" ]; }
+
+# Keys go to the outer pane, so they reach the inner server as typed and go
+# through its key tables, the way a keypress does.
+for keys in 'C-f' 'C-b f'; do
+  rm -f "$SIZE"
+  # shellcheck disable=SC2086
+  POUTER send-keys $keys
+  # 90% of 200 by 80% of 50 is 180 by 40, of which the border takes one cell
+  # on every side.
+  if until_ok 10 sized && [ "$(cat "$SIZE")" = "38 178" ]; then ok
+  else bad "[$keys] opens the picker in a popup 90% wide and 80% high" \
+           "the picker was given [$(cat "$SIZE" 2>/dev/null || echo nothing)] (rows cols) of a 200x50 client"; fi
+done
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
