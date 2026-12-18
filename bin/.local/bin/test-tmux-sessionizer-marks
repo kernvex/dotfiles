@@ -138,6 +138,7 @@ check "tmux.conf binds prefix M" 1 "$(wc -l < "$WORK/bind-M.tmux" | tr -d ' ')"
 T new-session -d -s host -c "$FIX/host" -x 160 -y 45 "sleep 900" \
   || { echo "could not start scratch server"; exit 1; }
 T set -g status off
+T set -g display-time 30000
 T source-file "$WORK/bind-M.tmux" || bad "the M binding loads" "tmux would not source it"
 live() { T new-session -d -s "$1" -c "$2" "sleep 900"; }
 live alpha "$FIX/a"; live beta "$FIX/b"; live gamma "$FIX/c"; live delta "$FIX/d"
@@ -158,6 +159,12 @@ press_M() { # <session>
 press_M alpha
 if until_ok 5 is_mark 1 alpha "$FIX/a"; then ok
 else bad "prefix M marks the current session at 1" "marks: [$(cat "$MARKS" 2>/dev/null)]"; fi
+# The outcome is said on the status line, and run-shell has no failure to report.
+toasted() { OUTER capture-pane -p | grep -q "$1"; }
+if until_ok 5 toasted 'marked alpha as 1'; then ok
+else bad "prefix M says what it did" "screen: [$(OUTER capture-pane -p | grep -v '^ *$')]"; fi
+if ! toasted returned; then ok
+else bad "prefix M does not fail" "screen: [$(OUTER capture-pane -p | grep -v '^ *$')]"; fi
 press_M host;  until_ok 5 is_mark 2 host "$FIX/host"
 press_M beta;  until_ok 5 is_mark 3 beta "$FIX/b"
 press_M gamma
@@ -172,6 +179,14 @@ press_M delta
 if until_ok 5 is_mark 3 delta "$FIX/d"; then ok
 else bad "prefix M fills the gap first" "marks: [$(cat "$MARKS" 2>/dev/null)]"; fi
 press_M delta; until_ok 5 not_mark 3
+if until_ok 5 toasted 'unmarked delta (was 3)'; then ok
+else bad "prefix M says what it undid" "screen: [$(OUTER capture-pane -p | grep -v '^ *$')]"; fi
+# Called the way the key calls it, from inside the server.
+TMUX="$(T display -p '#{socket_path}'),0,0" "$STORE" marks toggle-pane "$(T list-panes -t '=delta' -F '#{pane_id}')"
+check "toggle-pane exits 0" 0 "$?"
+out="$(TMUX="$(T display -p '#{socket_path}'),0,0" "$STORE" marks toggle-pane "$(T list-panes -t '=delta' -F '#{pane_id}')" 2>&1)"
+check "toggle-pane exits 0 the other way too" 0 "$?"
+check "toggle-pane prints nothing" "" "$out"
 # What run-shell prints lands over the pane, so the key prints nothing.
 check "prefix M leaves the pane alone" "" "$(T capture-pane -p -t delta | tr -d ' \n')"
 
@@ -227,7 +242,9 @@ queried()  { [ "$(query)" = "$1" ]; }
 row_drawn() { T capture-pane -e -p -t "$RUN" 2>/dev/null | grep -F -- "$1" | head -1; }
 pointed()   { T capture-pane -e -p -t "$RUN" 2>/dev/null | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌ //; s/ *$//'; }
 pointing()  { [ "$(pointed)" = "$1" ]; }
-faint()     { row_drawn "$1" | grep -q $'\033\\[\\(.*;\\)\\{0,1\\}2[;m]'; }
+# What a row is dressed in: its escapes alone, in order. Compared, never spelled:
+# how dim "dimmed" is will be tuned by eye.
+dress()     { row_drawn "$1" | grep -o $'\033\\[[0-9;]*m' | tr -d '\n' | cat -v; }
 
 DIRS="$FIX/dirs/zinc"
 for extra in '' "TS_COLOUR_RULES=('name:gamma:green')"; do
@@ -243,9 +260,10 @@ done
 
 # --- The current session, marked: in its place, dimmed, not choosable ---
 start_picker
-if pointing "Marks" && ! faint "1 [TMUX] alpha" && faint "2 [TMUX] host"; then ok
-else bad "the current marked session is dimmed and the others are not" \
-  "alpha: [$(row_drawn '1 [TMUX] alpha' | cat -v)] host: [$(row_drawn '2 [TMUX] host' | cat -v)]"; fi
+if pointing "Marks" && [ "$(dress '1 [TMUX] alpha')" = "$(dress '[TMUX] beta')" ] \
+   && [ "$(dress '2 [TMUX] host')" != "$(dress '1 [TMUX] alpha')" ]; then ok
+else bad "the current marked session is drawn apart, and the other marks as any session" \
+  "alpha: [$(dress '1 [TMUX] alpha')] beta: [$(dress '[TMUX] beta')] host: [$(dress '2 [TMUX] host')]"; fi
 T send-keys -t "$RUN" Enter
 if open_still && on host; then ok; else bad "Enter on the header does nothing" "rc: [$(cat "$RC" 2>/dev/null)] client on: [$(current)]"; fi
 T send-keys -t "$RUN" Up Up

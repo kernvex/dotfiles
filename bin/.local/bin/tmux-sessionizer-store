@@ -87,11 +87,13 @@ marks_get() {
   printf '%s\t%s\n' "$name" "$dir"
 }
 
-# Sets $verdict to "marked N" or "unmarked N"; fails with the reason on stderr.
+# Sets $verdict to "marked N" or "unmarked N", or fails with $reason set. Says
+# nothing itself, and is never to be run in a subshell: the verdict is the answer.
 toggle() { # <name> <dir>
   local want_name="$1" want_dir="$2" i free="" name dir
+  verdict="" reason=""
   if [[ -z "$want_name" || -z "$want_dir" || "$want_name$want_dir" == *[$'\t\n']* ]]; then
-    echo "tmux-sessionizer-store: a mark needs a name and a directory, without tabs or newlines" >&2
+    reason="a mark needs a name and a directory, without tabs or newlines"
     return 2
   fi
 
@@ -101,39 +103,39 @@ toggle() { # <name> <dir>
       [[ -z "$free" ]] && free=$i
     elif parse_entry "${lines[i - 1]}" && [[ "$name" == "$want_name" ]] && same_dir "$dir" "$want_dir"; then
       lines[i - 1]=""
-      write_lines "$MARKS_FILE" || return 1
+      write_lines "$MARKS_FILE" || { reason="cannot write $MARKS_FILE"; return 1; }
       verdict="unmarked $i"
       return 0
     fi
   done
 
   if [[ -z "$free" ]]; then
-    echo "tmux-sessionizer-store: all nine marks are taken; unmark one first" >&2
+    reason="all nine marks are taken; unmark one first"
     return 1
   fi
   while ((${#lines[@]} < free)); do lines+=(""); done
   lines[free - 1]="$want_name"$'\t'"$want_dir"
-  write_lines "$MARKS_FILE" || return 1
+  write_lines "$MARKS_FILE" || { reason="cannot write $MARKS_FILE"; return 1; }
   verdict="marked $free"
 }
 
 # What `prefix M` runs. It always exits 0 and prints nothing: run-shell paints
 # anything else over the pane, so the outcome goes to the status line instead.
 toggle_pane() { # <pane id>
-  local said session path err
+  local said session path
   said="$(tmux display-message -p -t "$1" "#{session_name}"$'\t'"#{session_path}" 2>/dev/null)"
   session="${said%%$'\t'*}" path="${said#*$'\t'}"
   if [[ -z "$said" || -z "$session" ]]; then
     tmux display-message "marks: no session for pane $1" 2>/dev/null
     return 0
   fi
-  if err="$(toggle "$session" "$path" 2>&1)"; then
+  if toggle "$session" "$path"; then
     case "$verdict" in
     marked*)   tmux display-message "marked $session as ${verdict#marked }" ;;
     unmarked*) tmux display-message "unmarked $session (was ${verdict#unmarked })" ;;
     esac
   else
-    tmux display-message "${err#tmux-sessionizer-store: }"
+    tmux display-message "marks: $reason"
   fi
   return 0
 }
@@ -145,7 +147,7 @@ list)   marks_list ;;
 get)    [[ $# -eq 3 ]] || usage; marks_get "$3" ;;
 toggle)
   [[ $# -eq 4 ]] || usage
-  toggle "$3" "$4" || exit $?
+  toggle "$3" "$4" || { rc=$?; echo "tmux-sessionizer-store: $reason" >&2; exit $rc; }
   printf '%s\n' "$verdict"
   ;;
 toggle-pane) [[ $# -eq 3 ]] || usage; toggle_pane "$3" 2>/dev/null; exit 0 ;;
