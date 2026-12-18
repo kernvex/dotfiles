@@ -109,15 +109,24 @@ taken_names() { # <cwd> <own-window-id> — live windows on this cwd + our recor
   #     forgives only this window's own past; a dead pane id belonging to some
   #     OTHER conversation still counts as taken, because that conversation is
   #     still resumable under the handle it was given.
+  #
+  # The lists are joined with spaces, not newlines: BSD awk rejects a newline
+  # in a -v value as a fatal error, so a window with two panes (a split)
+  # once made this fail and every push into it silently did nothing. Pane
+  # ids and uuids never contain spaces.
+  # No log yet (no conversation has started on this machine) is no records,
+  # not a failure: awk on a missing file exits 2, which pipefail would turn
+  # into a silently skipped push.
+  [ -f "$STATE/sessions.log" ] || return 0
   local own_panes own_uuids
-  own_panes="$(tmux list-panes -t "$2" -F '#{pane_id}' 2>/dev/null)"
-  own_uuids="$(tmux list-panes -t "$2" -F '#{@claude_session}' 2>/dev/null)"
+  own_panes="$(tmux list-panes -t "$2" -F '#{pane_id}' 2>/dev/null | tr '\n' ' ')"
+  own_uuids="$(tmux list-panes -t "$2" -F '#{@claude_session}' 2>/dev/null | tr '\n' ' ')"
   awk -F'\t' -v c="$1" -v panes="$own_panes" -v uuids="$own_uuids" '
     BEGIN {
-      n = split(panes, p, "\n"); for (i = 1; i <= n; i++) if (p[i] != "") own[p[i]] = 1
+      n = split(panes, p, " "); for (i = 1; i <= n; i++) if (p[i] != "") own[p[i]] = 1
       # An unstamped pane yields an empty field; it must not match the empty
       # string and forgive every malformed record in the log.
-      m = split(uuids, u, "\n"); for (i = 1; i <= m; i++) if (u[i] != "") mine[u[i]] = 1
+      m = split(uuids, u, " "); for (i = 1; i <= m; i++) if (u[i] != "") mine[u[i]] = 1
     }
     $4 == c && !($2 in own) && !($3 in mine) { print $6 }
   ' "$STATE/sessions.log" 2>/dev/null | sort -u
@@ -171,12 +180,24 @@ deliver() { # <window-target>
 }
 
 adopt() { # <pane> <typed> — Claude's /rename becomes the window's name
-  local pane="$1" typed="$2" cwd wid current final
+  local pane="$1" typed="$2" cwd wid current final auto
   wid="$(tmux display -p -t "$pane" '#{window_id}')" || return 0
+  # A window has one handle: its lowest-index Claude pane's, the pane
+  # deliver pushes into. Another conversation split beside it keeps its own
+  # name and leaves the window's alone.
+  [ "$(claude_pane_of "$(tmux display -p -t "$pane" '#{session_name}:#{window_index}')")" = "$pane" ] \
+    || return 0
   current="$(tmux display -p -t "$pane" '#{window_name}')"
   cwd="$(tmux display -p -t "$pane" '#{pane_current_path}')"
   final="$(taken_names "$cwd" "$wid" | resolve_name "$typed")" || return 0
-  [ "$final" = "$current" ] || rename_window "$wid" "$final"
+  # Rename even when the name already matches if automatic-rename is on: the
+  # shipped format shows the pane title, so the window can equal the handle
+  # by coincidence and would drift with Claude's next title. A /rename pins
+  # the name, as prefix , does.
+  auto="$(tmux display -p -t "$wid" '#{automatic-rename}')"
+  if [ "$final" != "$current" ] || [ "$auto" = 1 ]; then
+    rename_window "$wid" "$final"
+  fi
   [ "$final" = "$typed" ] && return 0
   push_rename "$pane" "$final" "$(tmux display -p -t "$pane" '#{session_name}:#{window_index}')"
 }

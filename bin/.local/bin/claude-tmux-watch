@@ -161,7 +161,7 @@ class Watcher:
     def poll(self, conversations):
         for pane in list(self.panes):
             if pane not in conversations:
-                del self.panes[pane]
+                self.drop(pane)
         for pane, (path, base) in conversations.items():
             followed = self.panes.get(pane)
             if followed is None or followed.path != path:
@@ -178,6 +178,21 @@ class Watcher:
                 self.stamp_colour(pane, colour)
                 colour_changed(pane, old, colour)
         self.children = [c for c in self.children if c.poll() is None]
+
+    def drop(self, pane):
+        """Stop following a pane whose Claude left (exit, suspend, crash).
+
+        Its transcript's size becomes the new baseline, so a Claude that
+        returns to the pane before any SessionStart re-stamps it (fg after a
+        suspend, or a fresh Claude whose hook has not landed yet) does not
+        replay renames already acted on. Fails quietly if the pane is gone.
+        """
+        followed = self.panes.pop(pane)
+        try:
+            size = os.stat(followed.path).st_size
+        except OSError:
+            return
+        self.tmux("set", "-p", "-t", pane, "@claude_transcript_base", str(size))
 
     def adopt(self, pane, handle):
         """A /rename typed in Claude: the window follows, under the collision rule."""
