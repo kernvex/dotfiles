@@ -23,7 +23,7 @@
 # Ctrl-C, in shell history once run. The user presses Enter to launch.
 set -uo pipefail
 
-STATE="$HOME/.local/state/claude-tmux"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/claude-tmux"
 MF="$STATE/manifest.tsv"
 LOG="$STATE/sessions.log"
 

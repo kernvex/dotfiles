@@ -19,7 +19,7 @@
 # never block a claude launch. No-op outside tmux. Errors land in hook.err.
 set -u
 
-STATE="$HOME/.local/state/claude-tmux"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/claude-tmux"
 LOG="$STATE/sessions.log"
 LOCK="$STATE/.lock"
 mkdir -p "$STATE" 2>/dev/null || exit 0

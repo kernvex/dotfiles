@@ -67,7 +67,7 @@ import traceback
 HOME = os.path.expanduser("~")
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
                      "claude-tmux")
-HOOK_ERR = os.path.join(HOME, ".local", "state", "claude-tmux", "hook.err")
+HOOK_ERR = os.path.join(STATE, "hook.err")
 WATCH = os.path.join(HOME, ".local", "bin", "claude-tmux-watch")
 
 US = "\x1f"

@@ -200,6 +200,19 @@ t_track_stamps_pane_and_log() {
   assert_eq "log line carries cwd" "/tmp/projA" "$(printf '%s' "$line" | cut -f4)"
 }
 
+t_track_keeps_its_state_under_xdg_state_home() {
+  # Every claude-tmux script finds its state the same way, so a hook and the
+  # namer reading its log never look in two places.
+  local pane code uuid="11111111-2222-3333-4444-666666666666" xdg="$SCRATCH/xdg-state"
+  pane="$(T display -p -t main '#{pane_id}')"
+  hook_json "$uuid" /tmp/projX | HOME="$SCRATCH" XDG_STATE_HOME="$xdg" \
+    TMUX="$SOCKPATH,0,0" TMUX_PANE="$pane" PATH="$SHIM:$PATH" "$HERE/claude-tmux-track" >/dev/null
+  code=$?
+  assert_exit "track exits 0 with XDG_STATE_HOME set" 0 "$code"
+  assert_eq "track logs under XDG_STATE_HOME" "$uuid" \
+    "$(tail -1 "$xdg/claude-tmux/sessions.log" 2>/dev/null | cut -f3)"
+}
+
 t_track_no_tmux_is_noop() {
   local code
   hook_json aaaa /tmp/x | HOME="$SCRATCH" TMUX= TMUX_PANE= \
@@ -1234,6 +1247,7 @@ main() {
   setup
   trap teardown EXIT
   t_track_stamps_pane_and_log
+  t_track_keeps_its_state_under_xdg_state_home
   t_track_no_tmux_is_noop
   t_track_bad_json_is_noop
   t_track_concurrent_trim_no_data_loss

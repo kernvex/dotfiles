@@ -69,7 +69,7 @@ resolve_name() { # <raw>; taken list on stdin
   printf '%s\n' "$candidate"
 }
 
-STATE="$HOME/.local/state/claude-tmux"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/claude-tmux"
 # Verification budget in seconds; the test shrinks it to keep the suite fast.
 TIMEOUT="${CLAUDE_TMUX_NAME_TIMEOUT:-10}"
 
