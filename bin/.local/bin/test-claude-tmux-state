@@ -317,6 +317,12 @@ event "$P" session-start-startup
 event "$P" subagent-start
 event "$P" stop
 shows "setup: one subagent running" "●1" "$(window_mark teapot brew)"
+# SessionStart is also sent after a compaction (source "compact", not among the
+# captures), which may come in the middle of a turn: the conversation goes on.
+event "$P" user-prompt-submit
+sed 's/"source":"resume"/"source":"compact"/' "$FIXTURES/events/session-start-resume.json" | hook "$P"
+shows "a SessionStart after compaction keeps the state and the subagents" "◐1" "$(window_mark teapot brew)"
+event "$P" stop
 event "$P" session-start-resume
 shows "a conversation started again counts none of the last one's subagents" "●" "$(window_mark teapot brew)"
 

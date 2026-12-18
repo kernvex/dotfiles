@@ -28,8 +28,11 @@ subagent's prompt is open, else the conversation's own state.
     UserPromptSubmit, any other PreToolUse, PostToolUse(Failure),
     PostToolBatch, Pre/PostCompact    working
     Stop, StopFailure, Interrupt      your turn
-    SessionStart                      your turn, and both sets emptied (a pane
-                                      killed with kill -9 never sent SessionEnd)
+    SessionStart, source startup or resume   your turn, and both sets emptied
+                                      (a pane killed with kill -9 never sent
+                                      SessionEnd); source clear: your turn;
+                                      any other source (compact) is ignored,
+                                      since it may come in the middle of a turn
     SessionEnd                        no state
   Anything else is ignored. Approving a permission prompt fires nothing, so
   *needs permission* lasts until the approved tool finishes.
@@ -73,6 +76,10 @@ WORKING = {"UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure"
 YOUR_TURN = {"Stop", "StopFailure", "Interrupt"}
 CLOSES_PROMPT = {"PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch"}
 QUESTION_TOOL = "AskUserQuestion"
+# SessionStart sources that start a new Claude process: whatever it had running
+# went with the old one. Only these two were measured; "clear" is typed at the
+# prompt, and "compact" (or anything else) may come in the middle of a turn.
+FRESH_START = {"startup", "resume"}
 
 
 def transition(d, turn, running, prompting):
@@ -106,7 +113,12 @@ def transition(d, turn, running, prompting):
     if event in YOUR_TURN:
         return "your-turn", running, prompting
     if event == "SessionStart":
-        return "your-turn", set(), set()
+        source = d.get("source") or ""
+        if source in FRESH_START:
+            return "your-turn", set(), set()
+        if source == "clear":
+            return "your-turn", running, prompting
+        return None
     if event == "SessionEnd":
         return "", set(), set()
     return None
