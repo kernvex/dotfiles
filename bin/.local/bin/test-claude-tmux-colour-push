@@ -286,6 +286,20 @@ has_pushes() { [ "$(n_pushes "$1")" -ge "$2" ]; }
 if until_ok 3 has_pushes "$H_LOG" 3; then ok
 else bad "and tried again at the next turn" "received: [$(cat "$H_LOG")]"; fi
 
+# ==========================================================================
+# A pane being read in copy mode takes keys as copy-mode commands, not into
+# Claude's prompt: nothing is typed until the mode is left
+# ==========================================================================
+in_mode() { [ "$(T display -p -t "$1" '#{pane_in_mode}')" = 1 ]; }
+T copy-mode -t "$A"
+S groups colour web cyan >/dev/null
+sleep 2.5
+if in_mode "$A"; then ok; else bad "a pane in copy mode is left in it" "in mode: [$(T display -p -t "$A" '#{pane_in_mode}')]"; fi
+check "and its conversation is sent nothing" "" "$(pushes "$A_LOG" | grep cyan)"
+T send-keys -t "$A" -X cancel
+if until_ok 3 pushed "$A_LOG" cyan; then ok
+else bad "once the mode is left, the colour is pushed" "received: [$(cat "$A_LOG")]"; fi
+
 never_off_turn "nothing is ever typed into a conversation that is not at its turn" \
   "$A_LOG" "$B_LOG" "$C_LOG" "$D_LOG" "$E_LOG" "$F_LOG" "$G_LOG" "$H_LOG"
 

@@ -66,7 +66,9 @@ bar. The watcher is the one place that types it in, as `/color <name>`:
   - typed only when the prompt is known to be empty: the pane's foreground is
     Claude (a version number, as the state reader's guard has it) and its
     conversation state (@claude_state, claude-tmux-state) is *your turn*,
-    which a conversation also is the moment it starts. Read in the poll and
+    which a conversation also is the moment it starts; and the pane is in no
+    mode, since keys sent to a pane in copy mode are copy-mode commands (an
+    Enter there ends the mode) and never reach Claude. Read in the poll and
     again just before typing. A conversation that is working, asking, or has
     no state at all is left alone; it is pushed at its next *your turn*.
   - verified from the transcript: the push is done when the newest
@@ -179,16 +181,18 @@ class Watcher:
         """
         fmt = SEP.join(["#{pane_id}", "#{pane_current_command}",
                         "#{@claude_transcript}", "#{@claude_transcript_base}",
-                        "#{session_name}", "#{session_path}", "#{@claude_state}"])
+                        "#{session_name}", "#{session_path}", "#{@claude_state}",
+                        "#{pane_in_mode}"])
         out = self.tmux("list-panes", "-a", "-F", fmt)
         if out.returncode != 0:
             return None
         found = {}
         for row in out.stdout.splitlines():
             fields = row.split(SEP)
-            if len(fields) == 7 and fields[2] and is_claude(fields[1]):
+            if len(fields) == 8 and fields[2] and is_claude(fields[1]):
                 base = int(fields[3]) if fields[3].isdigit() else None
-                found[fields[0]] = Pane(fields[2], base, fields[1], fields[4], fields[5], fields[6])
+                found[fields[0]] = Pane(fields[2], base, fields[1], fields[4], fields[5],
+                                        fields[6], fields[7] == "1")
         return found
 
     def stamp(self, pane, option, value):
@@ -231,7 +235,7 @@ class Watcher:
     def push_colour(self, pane, info, followed):
         """Type the group's colour into the pane if it is owed and the prompt is empty."""
         push = self.pushes.get(pane)
-        if not (is_claude_strict(info.command) and info.state == YOUR_TURN):
+        if not (is_claude_strict(info.command) and info.state == YOUR_TURN) or info.in_mode:
             if push is not None:
                 push.new_turn()     # owed still: tried afresh at the next turn
             return
@@ -251,10 +255,11 @@ class Watcher:
                           "claude-tmux: /color %s not confirmed in %s" % (want, info.session))
             return
         # The poll's reading is up to a second old: look again just before typing.
-        now_ = self.tmux("display", "-p", "-t", pane,
-                         "#{pane_current_command}" + SEP + "#{@claude_state}")
-        command, _, state = now_.stdout.rstrip("\n").partition(SEP)
-        if now_.returncode != 0 or not is_claude_strict(command) or state != YOUR_TURN:
+        now_ = self.tmux("display", "-p", "-t", pane, SEP.join(
+            ["#{pane_current_command}", "#{@claude_state}", "#{pane_in_mode}"]))
+        fields = now_.stdout.rstrip("\n").split(SEP)
+        if now_.returncode != 0 or len(fields) != 3 or not is_claude_strict(fields[0]) \
+                or fields[1] != YOUR_TURN or fields[2] == "1":
             return
         self.tmux("send-keys", "-t", pane, "-l", "/color " + want)
         self.tmux("send-keys", "-t", pane, "Enter")
@@ -291,9 +296,10 @@ class Watcher:
 class Pane:
     """One conversation pane, as list-panes gave it this poll."""
 
-    def __init__(self, transcript, base, command, session, session_path, state):
+    def __init__(self, transcript, base, command, session, session_path, state, in_mode):
         self.transcript, self.base, self.command = transcript, base, command
         self.session, self.session_path, self.state = session, session_path, state
+        self.in_mode = in_mode      # copy mode (or another): keys would go to it
 
 
 class Push:
