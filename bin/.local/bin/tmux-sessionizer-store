@@ -36,6 +36,13 @@
 #                                                   name, (no group), or ctrl-r to rename
 #   tmux-sessionizer-store groups choose-pane <pane> the chooser for the pane's session; what
 #                                                   `prefix G` runs in a popup
+#   tmux-sessionizer-store rename <old> <new> <dir> every mark and group member holding <old>
+#                                                   in <dir> now holds <new>, in its place;
+#                                                   prints "mark N" / "group G" for each
+#   tmux-sessionizer-store renamed <session id>     the same for a session tmux has renamed;
+#                                                   what the session-renamed hook runs
+#   tmux-sessionizer-store stamp                    readies the sessions already running for
+#                                                   `renamed`; what tmux.conf runs as it loads
 #
 # THE FILE: ${XDG_STATE_HOME:-~/.local/state}/tmux-sessionizer/marks. Line N is mark
 # N, as `<session name><TAB><directory>`; an empty line is an empty number. A mark is
@@ -69,7 +76,8 @@ MARKS_FILE="$STATE_DIR/marks"
 GROUPS_FILE="$STATE_DIR/groups"
 MAX_MARKS=9
 
-usage() { sed -n '4,38p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+# The command list above: from line 4 to the first bare `#`.
+usage() { awk 'NR > 4 && /^#$/ { exit } NR >= 4' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # Sets $lines to the file, one element per line, nothing for a file not yet made.
 read_lines() {
@@ -606,6 +614,122 @@ groups_command() {
   *) usage ;;
   esac
 }
+
+# ---------------------------------------------------------------------------
+# Renames: a session renamed keeps its mark and its group.
+# ---------------------------------------------------------------------------
+# An entry is the pair, so only the name changes: the directory stays as it was
+# written (a hand edit's ~/ too), and so do the mark's number and the member's
+# place in its group. The same old name in another directory is another entry.
+
+# Every entry holding <old> in <dir> is rewritten, a hand edit's duplicates too.
+# Any entry already holding <new> in <dir> (its session gone, say) is the same
+# pair once the rename is done, and one pair has one mark and one group: the
+# renamed entry's, which was a live session's, so the other is dropped. A file
+# with nothing to rename is not written, so a hand-edited one is left as it was.
+# Each sets $hits to the line numbers renamed, and adds to $verdicts.
+
+rename_marks() { # <old> <new> <dir>
+  local i name dir dupes=()
+  hits=()
+  read_lines "$MARKS_FILE"
+  for ((i = 1; i <= MAX_MARKS && i <= ${#lines[@]}; i++)); do
+    parse_entry "${lines[i - 1]}" && same_dir "$dir" "$3" || continue
+    if [[ "$name" == "$1" ]]; then hits+=("$i"); elif [[ "$name" == "$2" ]]; then dupes+=("$i"); fi
+  done
+  ((${#hits[@]} > 0)) || return 0
+  for i in ${dupes[@]+"${dupes[@]}"}; do lines[i - 1]=""; done
+  for i in "${hits[@]}"; do
+    lines[i - 1]="$2"$'\t'"${lines[i - 1]#*$'\t'}"
+    verdicts+=("mark $i")
+  done
+  write_lines "$MARKS_FILE"
+}
+
+rename_members() { # <old> <new> <dir>
+  local j name dir dupes=()
+  hits=()
+  groups_read
+  for ((j = 0; j < ${#body[@]}; j++)); do
+    parse_entry "${body[j]}" && same_dir "$dir" "$3" || continue
+    if [[ "$name" == "$1" ]]; then hits+=("$j"); elif [[ "$name" == "$2" ]]; then dupes+=("$j"); fi
+  done
+  ((${#hits[@]} > 0)) || return 0
+  for j in ${dupes[@]+"${dupes[@]}"}; do owner[j]=-1; done
+  for j in "${hits[@]}"; do
+    body[j]="$2"$'\t'"${body[j]#*$'\t'}"
+    verdicts+=("group ${g_names[owner[j]]}")
+  done
+  groups_write
+}
+
+rename_everywhere() { # <old> <new> <dir>
+  verdicts=() reason=""
+  if [[ -z "$1" || -z "$2" || -z "$3" || "$1$2$3" == *[$'\t\n']* ]]; then
+    reason="a rename needs the old name, the new name and the directory, without tabs or newlines"
+    return 2
+  fi
+  [[ "$1" == "$2" ]] && return 0
+  rename_marks "$@" || { reason="cannot write $MARKS_FILE"; return 1; }
+  rename_members "$@" || { reason="cannot write $GROUPS_FILE"; return 1; }
+}
+
+# tmux's session-renamed hook names the session as it is now, never as it was.
+# So each session carries the name it was last known by, in a session option:
+# tmux.conf stamps it as a session is made, `stamp` stamps the sessions already
+# there when the config loads, and `renamed` restamps after carrying a rename.
+# A session with no stamp has no known old name: it is stamped, and nothing is
+# guessed from entries that look orphaned.
+KNOWN_AS=@sessionizer_name
+
+# Sets $id_name, $id_path and $id_known to the session with that id, or fails.
+# The sessions are scanned, never asked for by -t: a bare -t name is a prefix
+# match, and the id is what the hook was given.
+session_by_id() { # <session id>
+  local id
+  while IFS=$'\t' read -r id id_name id_path id_known; do
+    [[ "$id" == "$1" ]] && return 0
+  done < <(tmux list-sessions -F "#{session_id}"$'\t'"#{session_name}"$'\t'"#{session_path}"$'\t'"#{$KNOWN_AS}" 2>/dev/null)
+  return 1
+}
+
+# What the session-renamed hook runs. It prints nothing and always exits 0: a
+# hook's run-shell would put anything else over the pane. Only a store it could
+# not write is said, on the status line, since a mark would be left behind.
+session_renamed() { # <session id>
+  session_by_id "$1" || return 0
+  if [[ -n "$id_known" && "$id_known" != "$id_name" ]]; then
+    rename_everywhere "$id_known" "$id_name" "$id_path" ||
+      { tmux display-message "marks and groups: $reason"; return 0; }
+  fi
+  tmux set-option -t "$1" "$KNOWN_AS" "$id_name"
+}
+
+# Stamps every session with no stamp yet with the name it has now.
+stamp_sessions() {
+  local id name known
+  while IFS=$'\t' read -r id name known; do
+    [[ -n "$known" ]] || tmux set-option -t "$id" "$KNOWN_AS" "$name"
+  done < <(tmux list-sessions -F "#{session_id}"$'\t'"#{session_name}"$'\t'"#{$KNOWN_AS}" 2>/dev/null)
+}
+
+if [[ "${1:-}" == renamed ]]; then
+  [[ $# -eq 2 ]] || usage
+  session_renamed "$2" >/dev/null 2>&1
+  exit 0
+fi
+
+if [[ "${1:-}" == stamp ]]; then
+  stamp_sessions >/dev/null 2>&1
+  exit 0
+fi
+
+if [[ "${1:-}" == rename ]]; then
+  [[ $# -eq 4 ]] || usage
+  rename_everywhere "$2" "$3" "$4" || { rc=$?; printf 'tmux-sessionizer-store: %s\n' "$reason" >&2; exit $rc; }
+  ((${#verdicts[@]} == 0)) || printf '%s\n' "${verdicts[@]}"
+  exit 0
+fi
 
 if [[ "${1:-}" == groups ]]; then
   shift
