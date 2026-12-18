@@ -219,10 +219,20 @@ check "renaming an unmarked, ungrouped session changes no mark" "$marks_before" 
 check "nor any group" "$groups_before" "$(cat "$GROUPS_FILE")"
 check "and the session is renamed" "other" "$(T list-sessions -F '#{session_name}' | grep -x other)"
 
+# --- a grouped session that is not marked, so the picker lists it in its group ---
+mkdir -p "$FIX/d"
+live eps "$FIX/d"
+S groups join docs eps "$FIX/d" >/dev/null
+T rename-session -t =eps zeta
+groups_become "an unmarked member follows the rename too" \
+  "api work${tab}beta$tab$FIX/a"$'\n'"api work${tab}sigma$tab$FIX/a"$'\n'"api work${tab}delta$tab$FIX/c"$'\n'"docs${tab}alpha$tab$FIX/b"$'\n'"docs${tab}zeta$tab$FIX/d"
+
 # ==========================================================================
 # The picker, after the renames: the marks lead to the renamed sessions
 # ==========================================================================
 # The picker runs in a window of `host`, which makes host the current session.
+# A marked session is listed under Marks only, wearing its group's name as a
+# tag; a member that is not marked is listed under its group's header.
 CONF="$WORK/config/tmux-sessionizer/tmux-sessionizer.conf"
 mkdir -p "$(dirname "$CONF")"
 RC="$WORK/rc"
@@ -259,9 +269,9 @@ has_rows() { [ "$(rows)" = "$1" ]; }
 finished() { [ -s "$RC" ]; }
 
 if start_picker; then ok; else bad "the picker draws" "pane: [$(T capture-pane -p -t "$RUN")]"; fi
-want="Marks|1 [TMUX] sigma|2 alpha|3|4 [TMUX] delta|[TMUX] other|$FIX/dirs/zinc"
+want="Marks|1 api work [TMUX] sigma|2 docs alpha|3|4 api work [TMUX] delta|api work|api work beta|docs|docs [TMUX] zeta|[TMUX] other|$FIX/dirs/zinc"
 if until_ok 5 has_rows "$want"; then ok
-else bad "the picker's marks are the renamed sessions; alpha in the other directory is still its own" "rows: [$(rows)]"; fi
+else bad "the picker lists the renamed sessions in their marks and groups; alpha in the other directory is still its own" "rows: [$(rows)]"; fi
 T send-keys -t "$RUN" Escape
 until_ok 10 finished
 check "the picker closes cleanly" 0 "$(cat "$RC" 2>/dev/null)"
