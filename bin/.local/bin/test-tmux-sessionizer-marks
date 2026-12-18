@@ -330,7 +330,7 @@ check "the session is reopened under its name, in its directory" "kept $W/kept" 
   "$(T list-sessions -F '#{session_name} #{session_path}' | grep '^kept ')"
 check "a second resolve finds it live" "kept" "$(R resolve kept "$W/kept" 2>/dev/null)"
 check "and opens nothing more" 1 "$(T list-sessions -F '#S' | grep -c '^kept$')"
-T kill-session -t '=kept'
+T kill-session -t '=kept' 2>/dev/null
 
 T new-session -d -s clash -c "$W/elsewhere" "sleep 900"
 before="$(sessions)"
@@ -349,6 +349,99 @@ check "a missing directory opens nothing" "$before" "$(sessions)"
 
 R resolve "" "$W/kept" >/dev/null 2>&1; check "an entry needs a name" 2 "$?"
 R resolve kept >/dev/null 2>&1; check "an entry needs a directory" 2 "$?"
+
+# --- In the picker: 1 live, 2 gone, 3 its name taken elsewhere, 4 its directory
+# gone, 5 the current session's name, in another directory ---
+printf '%s\t%s\n' alpha "$FIX/a" kept "$W/kept" clash "$W/clash" gone "$W/gone" host "$W/clash" > "$MARKS"
+marks_before="$(cat "$MARKS")"
+
+start_picker
+T send-keys -t "$RUN" 2
+if until_ok 10 on kept; then ok; else bad "a digit on a mark whose session is gone goes there" "client on: [$(current)]"; fi
+check "the session it goes to is reopened in the mark's directory" "kept $W/kept" \
+  "$(T list-sessions -F '#{session_name} #{session_path}' | grep '^kept ')"
+if until_ok 10 finished && [ "$(cat "$RC")" = 0 ]; then ok
+else bad "a revival closes the picker cleanly" "exit status: [$(cat "$RC" 2>/dev/null || echo none)]"; fi
+# Back to host first: a client whose session is killed is detached, and the outer
+# server goes with it.
+T switch-client -t '=host'; until_ok 5 on host
+T kill-session -t '=kept' 2>/dev/null
+
+# A refusal is said where the user is looking, changes nothing, and leaves the
+# picker open on the same query.
+unchanged() { # <test name>
+  if open_still && on host && queried "" && [ "$(sessions)" = "$before" ] && [ "$(cat "$MARKS")" = "$marks_before" ]; then ok
+  else bad "$1" "rc: [$(cat "$RC" 2>/dev/null)] on: [$(current)] query: [$(query)] marks: [$(cat "$MARKS")]"; fi; }
+said() { # <test name> <text>
+  if until_ok 5 toasted "$2"; then ok; else bad "$1" "screen: [$(OUTER capture-pane -p | grep -v '^ *$')]"; fi; }
+
+start_picker
+before="$(sessions)"
+T send-keys -t "$RUN" 3
+said "a digit on a mark whose name is taken elsewhere says where each is" \
+  'clash is already a session in ~/work/elsewhere, not ~/work/clash'
+unchanged "a refused jump opens nothing and leaves the picker as it was"
+T send-keys -t "$RUN" 5
+said "the current session's name in another directory is a clash too" \
+  "host is already a session in ${FIX/#$HOME/\~}/host, not ~/work/clash"
+unchanged "a clash with the current session opens nothing"
+T send-keys -t "$RUN" 4
+said "a digit on a mark whose directory is gone says so" '~/work/gone no longer exists'
+unchanged "a mark whose directory is gone is kept, and nothing is opened"
+quit
+
+# --- The rows: a mark with no session is listed by name and can be chosen; one
+# whose directory is gone says so ---
+start_picker
+are_rows "marks with no session are listed by name, a missing directory flagged" \
+  "Marks|1 [TMUX] alpha|2 kept|3 clash|4 gone (missing)|5 host|[TMUX] beta|[TMUX] gamma|[TMUX] delta|[TMUX] clash|$DIRS"
+if [ "$(dress '2 kept')" != "$(dress '1 [TMUX] alpha')" ] && [ "$(dress '2 kept')" != "$(dress '[TMUX] beta')" ]; then ok
+else bad "a mark with no session is drawn apart from live ones" "kept: [$(dress '2 kept')] alpha: [$(dress '1 [TMUX] alpha')]"; fi
+T send-keys -t "$RUN" -l "'kept"
+are_rows "a mark with no session is found by its name" "2 kept"
+T send-keys -t "$RUN" C-u
+until_ok 5 queried ""
+
+T send-keys -t "$RUN" Up Up Up Up
+until_ok 5 pointing "4 gone (missing)"
+T send-keys -t "$RUN" Enter
+said "Enter on a mark whose directory is gone says so" '~/work/gone no longer exists'
+unchanged "Enter on a mark whose directory is gone keeps it, and opens nothing"
+T send-keys -t "$RUN" Down
+until_ok 5 pointing "3 clash"
+T send-keys -t "$RUN" Enter
+said "Enter on a mark whose name is taken elsewhere says where each is" \
+  'clash is already a session in ~/work/elsewhere, not ~/work/clash'
+unchanged "Enter on a clash opens nothing"
+T send-keys -t "$RUN" Down
+if until_ok 5 pointing "2 kept"; then ok; else bad "the cursor reaches a mark with no session" "on: [$(pointed)]"; fi
+leave Enter
+if until_ok 10 on kept; then ok; else bad "Enter on a mark whose session is gone goes there" "client on: [$(current)]"; fi
+check "Enter reopens it in the mark's directory" "kept $W/kept" \
+  "$(T list-sessions -F '#{session_name} #{session_path}' | grep '^kept ')"
+T switch-client -t '=host'; until_ok 5 on host
+
+# --- A server restart: every session goes, the marks stay and still lead there ---
+listed_before="$(S marks list)"
+OUTER kill-server 2>/dev/null; T kill-server 2>/dev/null
+# A new socket name: reusing one races the server that is still dying on it.
+SOCK="$SOCK-restarted"
+T new-session -d -s host -c "$FIX/host" -x 160 -y 45 "sleep 900" \
+  || { echo "could not restart the scratch server"; exit 1; }
+T set -g status off
+T set -g display-time 30000
+OUTER new-session -d -x 160 -y 45 "tmux -L $SOCK attach -t host"
+until_ok 10 attached || { echo "FAIL: no client attached to the restarted server"; exit 1; }
+
+check "the marks outlive the server" "$listed_before" "$(S marks list)"
+start_picker
+are_rows "after a restart every mark is listed, none of them live" \
+  "Marks|1 alpha|2 kept|3 clash|4 gone (missing)|5 host|$DIRS"
+leave 1
+if until_ok 10 on alpha; then ok; else bad "after a restart a digit reopens its mark" "client on: [$(current)]"; fi
+check "after a restart the mark reopens in its directory" "alpha $FIX/a" \
+  "$(T list-sessions -F '#{session_name} #{session_path}' | grep '^alpha ')"
+check "after a restart the store resolves an entry" "clash" "$(R resolve clash "$W/clash" 2>/dev/null)"
 
 check "nothing was written in the repo" "$repo_before" \
   "$(git -C "$REPO" status --porcelain --untracked-files=all 2>/dev/null)"
