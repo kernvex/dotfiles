@@ -63,6 +63,7 @@ chmod +x "$SCRATCH/fake-check"
 
 cleanup() {
   T kill-server 2>/dev/null
+  [ -n "${SOCKPATH:-}" ] && rm -f "$SOCKPATH"   # tmux leaves it behind
   [ -n "${CLIENT_PID:-}" ] && kill "$CLIENT_PID" 2>/dev/null
   rm -rf "$SCRATCH"
 }
