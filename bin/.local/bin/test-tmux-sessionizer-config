@@ -107,7 +107,9 @@ said_nothing() { # <when>
   if finished && [ ! -s "$OUT" ]; then ok; else bad "nothing is said, $1" "printed: [$(cat "$OUT")]"; fi
 }
 
-T new-session -d -s host -c "$HOME_DIR" -x 160 -y 60 "sleep 900" \
+# 240 wide: the preview takes the right 45%, and the walked directories, under a
+# long temporary path, have to fit whole in what is left.
+T new-session -d -s host -c "$HOME_DIR" -x 240 -y 60 "sleep 900" \
   || { echo "could not start scratch server"; exit 1; }
 T set -g default-terminal tmux-256color
 T set -g status off

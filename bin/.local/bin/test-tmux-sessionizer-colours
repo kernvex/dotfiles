@@ -57,12 +57,14 @@ mkdir -p "$FIX/plain" "$FIX/study/chemistry/lab" "$FIX/study-old" "$FIX/study/di
 printf '#!/bin/sh\ncat > %s/clipboard\n' "$WORK" > "$WORK/stubs/pbcopy"
 chmod +x "$WORK/stubs/pbcopy"
 
-T new-session -d -s host -c "$FIX/plain" -x 160 -y 45 "sleep 900" \
+# 240 wide: the preview takes the right 45%, and the walked directories, under a
+# long temporary path, have to fit whole in what is left.
+T new-session -d -s host -c "$FIX/plain" -x 240 -y 45 "sleep 900" \
   || { echo "could not start scratch server"; exit 1; }
 T set -g default-terminal tmux-256color
 T set -g status off
 live() { T new-session -d -s "$1" -c "$2" "sleep 900"; }
-OUTER new-session -d -x 160 -y 45 "tmux -L $SOCK attach -t host"
+OUTER new-session -d -x 240 -y 45 "tmux -L $SOCK attach -t host"
 
 until_ok() { local d=$(( $(date +%s) + $1 )); shift
   while [ "$(date +%s)" -lt "$d" ]; do "$@" && return 0; sleep 0.1; done; return 1; }
@@ -99,7 +101,8 @@ choose() { # <session> <key>
   leave "$2"
 }
 
-# Three readings of the list as it is drawn.
+# Three readings of the list as it is drawn, beside the preview, which is not
+# read: each row is cut where the preview's box begins.
 #
 # paint: what one candidate is painted with, "<background>/<foreground>", or a
 # word when there is no such pair to give:
@@ -119,7 +122,7 @@ pointed() { drawn pointed ""; }
 # be carried from cell to cell; -N keeps the trailing cells, which is what says
 # the colour runs the whole row. Reversed cells are read the way they look.
 drawn() { # <reading> <candidate text>
-  T capture-pane -e -N -p -t "$RUN" | LC_ALL=C awk -v reading="$1" -v want="$2" '
+  T capture-pane -e -N -p -t "$RUN" | list_half | LC_ALL=C awk -v reading="$1" -v want="$2" '
     function attribute(n, on) { attrs = substr(attrs, 1, n - 1) on substr(attrs, n + 1) }
     function sgr(p,   n, a, i) {
       n = split(p == "" ? "0" : p, a, ";")
@@ -171,14 +174,17 @@ drawn() { # <reading> <candidate text>
       verdict = cellbg[at] "/" cellfg[at]
       for (i = at; i < at + length(want); i++)
         if (cellbg[i] "/" cellfg[i] != verdict) verdict = "mixed"
-      # The last column or two belong to the scrollbar and the border.
-      far = cells >= 150 ? cellbg[150] : "-"
+      # The last column or two belong to the scrollbar and the gap before the
+      # preview; the one before them is the last of the list.
+      far = cells > at + length(want) + 2 ? cellbg[cells - 2] : "-"
       if (verdict != "mixed" && far != cellbg[at]) verdict = "ragged"
       print (verdict == "-/-" ? "plain" : verdict)
       found = 1; exit
     }
     END { if (reading == "paint" && !found) print "absent" }'
 }
+# Every row up to the preview's box: its top corner, its side, its bottom corner.
+list_half() { perl -CSD -pe 's/[\x{256D}\x{2502}\x{2570}].*//'; }
 # Dressed means BOTH halves were chosen: a background alone leaves the text to
 # whatever the theme uses, which is how white ends up on yellow.
 dressed() { case "$1" in plain | mixed | ragged | absent | -/* | */-) return 1 ;; */*) return 0 ;; esac; return 1; }
@@ -210,26 +216,25 @@ start_picker </dev/null
 if choose Acme-api-2 C-y && [ "$(cat "$WORK/clipboard")" = "$FIX/plain" ]; then ok
 else bad "ctrl-y copies a plain session's path" "clipboard: [$(cat "$WORK/clipboard" 2>/dev/null)]"; fi
 
-# And to the letter: what fzf is called with and what it is given to list, as both
-# were before there were rules. The real fzf still runs, behind one that notes them.
-printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/fzf-args"\ntee "%s/fzf-input" | "%s" "$@"\n' \
-  "$WORK" "$WORK" "$(command -v fzf)" > "$WORK/stubs/fzf"
-chmod +x "$WORK/stubs/fzf"
-printf '%s\n' --footer 'ctrl-y  yank path' --bind \
-  "ctrl-y:execute-silent($(printf %q "$SESSIONIZER") --yank {})+abort" > "$WORK/plain-args"
+# Without rules, and with rules that say nothing, every row reads as its line and
+# nothing else: no field behind it shows, and none of it is searched. The rows
+# are compared as a set, because their order is not this file's business.
+rows() { T capture-pane -p -t "$RUN" | list_half | sed -n 's/^▌ //p' | sed 's/ *$//' | sort; }
 printf '%s\n' '[TMUX] 000-cursor' '[TMUX] Acme' '[TMUX] Acme-api-2' '[TMUX] Acme-api-42-login' \
-  '[TMUX] MyAcme' '[TMUX] acme-old' "$FIX/study/dirs/Acme-folder" > "$WORK/plain-input"
+  '[TMUX] MyAcme' '[TMUX] acme-old' "$FIX/study/dirs/Acme-folder" | sort > "$WORK/plain-rows"
 for conf in '' $'TS_COLOUR_RULES=()\nTS_COLOUR_RULES_COMMAND=""'; do
-  rm -f "$WORK/fzf-args" "$WORK/fzf-input"
   start_picker <<<"$conf"
-  for what in args input; do
-    if cmp -s "$WORK/plain-$what" "$WORK/fzf-$what"; then ok
-    else bad "without rules fzf's $what are what they always were, given [$conf]" \
-             "$(diff "$WORK/plain-$what" "$WORK/fzf-$what" 2>&1 | cat -v)"; fi
-  done
+  if [ "$(rows)" = "$(cat "$WORK/plain-rows")" ]; then ok
+  else bad "without rules every row reads as its line alone, given [$conf]" \
+           "$(diff "$WORK/plain-rows" <(rows) 2>&1 | cat -v)"; fi
+  if T capture-pane -p -t "$RUN" | grep -q 'ctrl-y  yank path'; then ok
+  else bad "without rules the yank's footer is drawn, given [$conf]" "pane: [$(T capture-pane -p -t "$RUN")]"; fi
+  T send-keys -t "$RUN" -l "'plain"
+  if until_ok 10 gone 000-cursor && gone Acme-api-2; then ok
+  else bad "without rules a word in a session's directory does not find it, given [$conf]" \
+           "pane: [$(T capture-pane -p -t "$RUN")]"; fi
   quit
 done
-rm "$WORK/stubs/fzf"
 
 # --------------------------------------------------------------------------
 # Name rules: anchored at the start of the name, and case-sensitive.
