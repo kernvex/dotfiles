@@ -11,7 +11,10 @@ decision rests on, against the real Claude, on an isolated tmux server:
      user's settings left out (`--safe-mode --setting-sources project,local`),
      so none of the user's hooks, plugins or MCP servers run in it, this
      probe's own trigger included;
-  3. `/color cyan`, `/color default`, `/rename <probe name>` typed in;
+  3. its fresh, empty input line read as empty (by `claude-tmux-watch
+     --input`, the reader the watcher's pushes wait on: read wrong, a push
+     would never be typed, or would be typed over a draft); then
+     `/color cyan`, `/color default`, `/rename <probe name>` typed in;
   4. after each, the transcript's newest agent-color / custom-title (read by
      `claude-tmux-watch --read`, the reader the sync itself uses) and, after
      the rename, the pane title;
@@ -262,13 +265,10 @@ class Timeout(Exception):
     pass
 
 
-# Claude's input line: the prompt sign between two horizontal rules (the top
-# one carries the conversation's name once it has one). A selection dialog,
-# and the slash-command menu under the input box, mark the chosen option with
-# the same sign, but never between two rules. The probe's commands are one
-# line each, so the input box is always exactly that one line.
-PROMPT = re.compile(r"^\s*[❯>]\s?(.*?)\s*[│|]?\s*$")
-RULE = re.compile(r"^\s*─{3,}")
+# Claude's input line is read by claude-tmux-watch --input, the recogniser
+# the watcher uses before it types anything into a conversation: the prompt
+# sign between two horizontal rules, its dim placeholder not counted as
+# input. Driving Claude through it here is what checks it on each version.
 # Dialogs the probe may meet, each answered by a key that refuses or
 # dismisses. Any other dialog fails the probe as "could not drive".
 #   - An ancestor directory's CLAUDE.md importing a file outside the probe's
@@ -314,14 +314,13 @@ class LiveCheck:
             time.sleep(0.25)
 
     def prompt_text(self):
-        """Text on Claude's input line, or None when no input line shows."""
-        found = None
-        lines = self.screen().splitlines()
-        for above, line, below in zip(lines, lines[1:], lines[2:]):
-            m = PROMPT.match(line)
-            if m and RULE.match(above) and RULE.match(below):
-                found = m.group(1)
-        return found
+        """Text on Claude's input line ("" when empty), or None when none shows."""
+        screen = self.tmux("capture-pane", "-e", "-p", "-t", self.pane).stdout
+        r = subprocess.run([sys.executable, WATCH, "--input"], input=screen.encode(),
+                           capture_output=True)
+        if r.returncode not in (0, 1):
+            raise Drift("could not drive: %s --input failed" % WATCH)
+        return r.stdout.decode().rstrip("\n") if r.returncode == 0 else None
 
     def read(self):
         """(handle, colour) from the transcript, as the sync reads it."""
@@ -350,9 +349,7 @@ class LiveCheck:
     def ready(self, label):
         """Wait for an input line on a screen that has stopped changing.
 
-        The line need not be empty: an idle prompt can show placeholder text,
-        which capture-pane cannot tell from typed text. type() checks that
-        what it typed is exactly what the line then shows.
+        type() checks that what it typed is exactly what the line then shows.
         """
         deadline = time.time() + 60
         last, since = None, time.time()
@@ -472,6 +469,10 @@ class LiveCheck:
     def steps(self):
         sources = ("--safe-mode", "--setting-sources", "project,local")
         self.launch("--session-id", self.sid, *sources)
+        # The watcher types a push only into an input line it reads as empty;
+        # a fresh one shows a placeholder. Read as typed, no push would land.
+        self.expect(5, lambda: self.prompt_text() == "",
+                    "input line: a fresh conversation's empty prompt does not read as empty")
 
         self.type("/color cyan")
         self.expect_read(None, "cyan", "agent-color: /color cyan left no agent-color cyan")
