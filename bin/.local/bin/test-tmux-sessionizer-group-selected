@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# Tests for grouping several sessions at once from the Ctrl-f picker: Tab
+# selects session rows, ctrl-t hands them to the groups chooser (the one
+# `prefix G` opens), with the REAL fzf.
+#
+#   ./test-tmux-sessionizer-group-selected                       the sessionizer beside this file
+#   TMUX_SESSIONIZER=<path> ./test-tmux-sessionizer-group-selected    any other copy
+#
+# exit 0 = pass
+#
+# TOLD WHERE THE SCRIPT LIVES for the reason test-tmux-sessionizer-colours is: the
+# sessionizer is a submodule, empty in a fresh worktree. A path that leads nowhere
+# FAILS rather than skips. The store is the one beside this file.
+#
+# THE CHOOSER'S OWN ROWS ARE NOT ASSERTED here: test-tmux-sessionizer-groups owns
+# them. This file asserts only that the chooser opens for the sessions picked,
+# and what the store holds once it has been answered.
+#
+# THE STORE IS NEVER THE REAL ONE: HOME, XDG_STATE_HOME and TMPDIR point into a
+# temp dir, for this process and for the scratch servers started from it.
+#
+# TWO SCRATCH SERVERS, NEVER THE LIVE ONE. The outer one holds a real client
+# attached to the inner, so a toast has a client to be shown on, and it is read
+# off the outer pane, which is that client's screen.
+#
+# EXIT STATUS IS ASSERTED, not just output (test-tmux-open-url's header).
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+HERE="$(dirname "$SELF")"
+STORE="$HERE/tmux-sessionizer-store"
+SESSIONIZER="${TMUX_SESSIONIZER:-$HERE/tmux-sessionizer}"
+if [ ! -x "$SESSIONIZER" ]; then
+  echo "FAIL: no sessionizer at $SESSIONIZER — set TMUX_SESSIONIZER to the one under test" >&2
+  exit 1
+fi
+SESSIONIZER="$(cd -P "$(dirname "$SESSIONIZER")" && pwd)/$(basename "$SESSIONIZER")"
+for tool in fzf perl pgrep; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "SKIP: no $tool"; exit 0; }
+done
+
+# Nobody's own config, state or fzf options get a say.
+unset TMUX TMUX_PANE FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND EDITOR VISUAL
+export SHELL=/bin/sh
+
+SOCK="group-sel-$$-$RANDOM"
+T()     { tmux -L "$SOCK" -f /dev/null "$@"; }
+OUTER() { tmux -L "$SOCK-outer" -f /dev/null "$@"; }
+# Under /tmp rather than $TMPDIR: walked directories are drawn in the list, and
+# a long temporary path would be cut short there.
+WORK="$(mktemp -d /tmp/group-sel.XXXXXX)"
+cleanup() { OUTER kill-server 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$WORK"; }
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+ok()  { PASS=$((PASS + 1)); }
+bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n        %s\n' "$1" "$2"; }
+check() { # <test name> <want> <got>
+  if [ "$2" = "$3" ]; then ok; else bad "$1" "want: [$(printf '%s' "$2" | cat -vt)]  got: [$(printf '%s' "$3" | cat -vt)]"; fi; }
+
+until_ok() { local d=$(( $(date +%s) + $1 )); shift
+  while [ "$(date +%s)" -lt "$d" ]; do "$@" && return 0; sleep 0.1; done; return 1; }
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
+within_ms() { # <ms> <predicate...>
+  local d; d=$(( $(now_ms) + $1 )); shift
+  while :; do "$@" && return 0; [ "$(now_ms)" -lt "$d" ] || return 1; sleep 0.1; done; }
+
+# Physical, because mktemp answers through a symlink (/var is /private/var here).
+WORK="$(cd -P "$WORK" && pwd)"
+export HOME="$WORK/home" XDG_STATE_HOME="$WORK/state"
+TMP="$WORK/tmp"
+GROUPS_FILE="$XDG_STATE_HOME/tmux-sessionizer/groups"
+FIX="$WORK/fix"
+mkdir -p "$HOME/.local/bin" "$TMP" "$(dirname "$GROUPS_FILE")" \
+  "$FIX/a" "$FIX/b" "$FIX/c" "$FIX/d" "$FIX/e" "$FIX/host" "$FIX/dirs/zinc" "$WORK/bin"
+ln -s "$STORE" "$HOME/.local/bin/tmux-sessionizer-store"
+# The real store, slowed down on demand when asked for the marks list, which is
+# what every refresh asks first: while $WORK/slow exists a refresh is always
+# running, so one that outlived the picker would still be there to be found.
+cat > "$WORK/bin/slow-store" <<EOF
+#!/bin/sh
+[ "\$1 \$2" = "marks list" ] && [ -e '$WORK/slow' ] && sleep 2.345
+exec '$STORE' "\$@"
+EOF
+chmod +x "$WORK/bin/slow-store"
+S() { "$STORE" "$@"; }
+tab=$'\t'
+
+T new-session -d -s host -c "$FIX/host" -x 160 -y 45 "sleep 900" \
+  || { echo "could not start scratch server"; exit 1; }
+T set -g status off
+T set -g display-time 30000
+live() { T new-session -d -s "$1" -c "$2" "sleep 900"; }
+live alpha "$FIX/a"; sleep 1; live beta "$FIX/b"; sleep 1; live gamma "$FIX/c"; sleep 1; live delta "$FIX/d"
+OUTER new-session -d -x 160 -y 45 "tmux -L $SOCK attach -t host"
+attached() { [ -n "$(T list-clients -F x 2>/dev/null)" ]; }
+until_ok 10 attached || { echo "FAIL: no client attached to the scratch server"; exit 1; }
+
+current() { T list-clients -F '#{client_session}'; }
+on()      { [ "$(current)" = "$1" ]; }
+screen()  { OUTER capture-pane -p; }
+toasted() { screen | grep -qF -- "$1"; }
+# A message stays up for display-time, so the one before is replaced first.
+wipe() { T display-message -c "$(T list-clients -F '#{client_name}' | head -1)" "(no message)"; until_ok 5 toasted '(no message)'; }
+said() { # <test name> <text>
+  if until_ok 5 toasted "$2"; then ok; else bad "$1" "screen: [$(screen | grep -v '^ *$')]"; fi; }
+group_is() { [ "$(S groups of "$1" "$2" 2>/dev/null)" = "$3" ]; }
+in_group() { # <test name> <name> <dir> <group>
+  if until_ok 5 group_is "$2" "$3" "$4"; then ok; else bad "$1" "groups: [$(cat "$GROUPS_FILE" 2>/dev/null)]"; fi; }
+
+CONF="$WORK/config/tmux-sessionizer/tmux-sessionizer.conf"
+mkdir -p "$(dirname "$CONF")"
+printf 'TS_SEARCH_PATHS=(%q)\n' "$FIX/dirs" > "$CONF"
+printf '%s\n' "TS_STORE_COMMAND='$WORK/bin/slow-store'" >> "$CONF"
+start_picker() { # [shell]  -> sets RUN, RC
+  RC="$WORK/rc"; rm -f "$RC"
+  T switch-client -t '=host'; until_ok 5 on host
+  RUN="$(T new-window -P -F '#{pane_id}' -t host: -c "$FIX/host" \
+    "export HOME='$HOME' XDG_CONFIG_HOME='$WORK/config' XDG_CACHE_HOME='$WORK/cache' \
+       XDG_STATE_HOME='$XDG_STATE_HOME' TMPDIR='$TMP' SHELL='${1:-/bin/sh}'; \
+     '$SESSIONIZER' 2>/dev/null; echo \$? > '$RC'")"
+  until_ok 15 listed
+}
+pane()     { T capture-pane -p -t "$RUN" 2>/dev/null; }
+listed()   { pane | grep -q 'dirs/zinc'; }
+# Every row up to the preview's box (its top corner, its side, its bottom corner),
+# and the escapes that colour the box: only the list is read.
+list_half() { perl -CSD -pe 's/(?:\e\[[0-9;:]*m)*[\x{256D}\x{2502}\x{2570}].*//'; }
+finished() { [ -s "$RC" ]; }
+open_still() { sleep 1; ! finished && pane >/dev/null; }
+closed_cleanly() { # <test name>
+  if until_ok 10 finished && [ "$(cat "$RC")" = 0 ]; then ok
+  else bad "$1" "exit status: [$(cat "$RC" 2>/dev/null || echo none)]"; fi; }
+
+# The rows on screen, first to last, joined by |, as fzf draws them after its
+# gutter (a selected row's gutter holds fzf's marker); a row's place is its
+# distance from the prompt line.
+rows() {
+  pane | list_half | awk '
+    /^>( |$)/ { prompt = NR }
+    { text[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        t = text[i]
+        if (sub(/^▌[ ┃]/, "", t) == 0) continue
+        sub(/ *$/, "", t)
+        printf "%d %s\n", (i > prompt ? i - prompt : prompt - i), t
+      }
+    }' | sort -n | cut -d' ' -f2- | paste -sd'|' -
+}
+has_rows() { [ "$(rows)" = "$1" ]; }
+are_rows() { # <test name> <rows>
+  if until_ok 5 has_rows "$2"; then ok; else bad "$1" "rows: [$(rows)]"; fi; }
+# The rows fzf has selected, in any order: those with its marker in the gutter.
+selected() { pane | list_half | sed -n 's/^▌┃//p' | sed 's/ *$//' | LC_ALL=C sort | paste -sd'|' -; }
+is_selected() { [ "$(selected)" = "$(printf '%s' "$1" | tr '|' '\n' | LC_ALL=C sort | paste -sd'|' -)" ]; }
+selection_is() { # <test name> <rows, any order>
+  if until_ok 5 is_selected "$2"; then ok; else bad "$1" "selected: [$(selected)] rows: [$(rows)]"; fi; }
+query()    { pane | list_half | sed -n 's/^> \{0,1\}//p' | head -1 | sed 's/ *$//'; }
+queried()  { [ "$(query)" = "$1" ]; }
+pointed()  { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌[ ┃]//; s/ *$//'; }
+pointing() { [ "$(pointed)" = "$1" ]; }
+# A row at a time, up and then down, until the cursor is on <row>.
+point_at() { # <row>
+  local n way
+  for way in Up Down; do
+    for n in $(seq 1 15); do pointing "$1" && return 0; T send-keys -t "$RUN" "$way"; sleep 0.1; done
+  done
+  pointing "$1" || { bad "setup: the cursor reaches $1" "on: [$(pointed)]"; return 1; }
+}
+# Tab on one row, found by typing it exactly, then the query cleared again.
+tab_on() { # <query> <row>
+  T send-keys -t "$RUN" -l "'$1"
+  until_ok 5 pointing "$2" || bad "setup: typing $1 puts the cursor on $2" "on: [$(pointed)]"
+  T send-keys -t "$RUN" Tab
+  sleep 0.3
+  T send-keys -t "$RUN" C-u
+  until_ok 5 queried "" || bad "setup: the query clears" "query: [$(query)]"
+}
+chooser_for() { pane | grep -qF -- "group for $1>"; }
+chooser_opens() { # <test name> <who>
+  if until_ok 10 chooser_for "$1"; then ok; else bad "$2" "pane: [$(pane | grep -v '^ *$')]"; fi; }
+# What the picker leaves running once fzf is gone: its refreshes, and what they
+# wait on. fzf itself is left out: its arguments name the refresh too.
+refreshes() { pgrep -lf -- "$SESSIONIZER --refresh" | grep -v '^[0-9]* fzf ' | grep -c . ; }
+refreshing() { [ "$(refreshes)" -gt 0 ]; }
+stray()      { pgrep -f 'sleep 2.345' | grep -c . ; }
+no_refresh() { [ "$(refreshes)" = 0 ] && [ "$(stray)" = 0 ]; }
+
+DIRS="$FIX/dirs/zinc"
+# A member whose session is gone, under a header of its group: an inert row and
+# a dead one to Tab on. Its directory is gone too, so its row says "(missing)",
+# and its name is not its line.
+printf '[old]\nghost\t%s\n' "$FIX/g" > "$GROUPS_FILE"
+ALL="old|old ghost (missing)|[TMUX] alpha|[TMUX] beta|[TMUX] gamma|[TMUX] delta|$DIRS"
+
+# ==========================================================================
+# Three selected sessions join one new group in one action
+# ==========================================================================
+for sh in /bin/sh "$(command -v fish || true)"; do
+  [ -n "$sh" ] || { echo "  (no fish: the fish run is skipped)"; continue; }
+  given=" (SHELL=$(basename "$sh"))"
+  printf '[old]\nghost\t%s\n' "$FIX/g" > "$GROUPS_FILE"
+  if start_picker "$sh"; then ok; else bad "the picker draws$given" "pane: [$(pane)]"; fi
+  are_rows "setup: the picker lists the header, the dead member, the sessions, the directory$given" "$ALL"
+  if pane | grep -qE 'ctrl-o  edit marks    ctrl-t  group( |$)'; then ok
+  else bad "the footer names ctrl-t$given" "pane: [$(pane | grep -v '^ *$')]"; fi
+  tab_on alpha "[TMUX] alpha"
+  tab_on beta "[TMUX] beta"
+  tab_on gamma "[TMUX] gamma"
+  selection_is "Tab selects session rows, one by one$given" "[TMUX] alpha|[TMUX] beta|[TMUX] gamma"
+  wipe
+  : > "$WORK/slow"
+  until_ok 5 refreshing || bad "setup: a refresh is running while the picker is open$given" "none found"
+  T send-keys -t "$RUN" C-t
+  chooser_opens "3 sessions" "ctrl-t opens the groups chooser for the three selected$given"
+  if within_ms 500 no_refresh; then ok
+  else bad "no refresh of the picker outlives ctrl-t$given" "refreshes: [$(refreshes)], their waits: [$(stray)]"; fi
+  rm -f "$WORK/slow"
+  T send-keys -t "$RUN" -l trio
+  sleep 0.5
+  T send-keys -t "$RUN" Enter
+  in_group "the first selected joins the new group$given" alpha "$FIX/a" trio
+  in_group "the second$given" beta "$FIX/b" trio
+  in_group "the third$given" gamma "$FIX/c" trio
+  said "the chooser says what it did$given" "alpha joined trio, a new group; beta joined trio; gamma joined trio"
+  check "the one not selected is left out$given" "" "$(S groups of delta "$FIX/d" 2>/dev/null)"
+  closed_cleanly "the picker closes cleanly after grouping$given"
+  check "grouping goes nowhere: the client stays where it was$given" host "$(current)"
+  check "nothing is left in the temp dir$given" "" "$(ls -A "$TMP")"
+done
+
+# ==========================================================================
+# The footer names ctrl-t beside every other key, marks' included
+# ==========================================================================
+MARKS="$XDG_STATE_HOME/tmux-sessionizer/marks"
+printf 'epsilon\t%s\n' "$FIX/e" > "$MARKS"
+start_picker
+if pane | grep -qE 'ctrl-y  yank path    1-9  jump to mark    ctrl-o  edit marks    ctrl-t  group( |$)'; then ok
+else bad "with marks, the footer names ctrl-t after the others, whole" "pane: [$(pane | grep -v '^ *$')]"; fi
+T send-keys -t "$RUN" Escape
+closed_cleanly "setup: Escape closes the picker"
+rm -f "$MARKS"
+
+# ==========================================================================
+# What Tab and ctrl-t do on rows that are not sessions
+# ==========================================================================
+start_picker
+are_rows "setup: three sessions are under trio now" \
+  "old|old ghost (missing)|trio|trio [TMUX] alpha|trio [TMUX] beta|trio [TMUX] gamma|[TMUX] delta|$DIRS"
+point_at trio
+T send-keys -t "$RUN" Tab
+if until_ok 3 pointing "old ghost (missing)" && [ -z "$(selected)" ]; then ok
+else bad "Tab on a group's header selects nothing, and moves on" "selected: [$(selected)] on: [$(pointed)]"; fi
+point_at "$DIRS"
+T send-keys -t "$RUN" Tab
+sleep 0.5
+check "Tab on a walked directory selects nothing" "" "$(selected)"
+groups_before="$(cat "$GROUPS_FILE")"
+point_at "$DIRS"
+wipe
+T send-keys -t "$RUN" C-t
+said "ctrl-t with no session to group says so" "nothing to group"
+if open_still && [ "$(cat "$GROUPS_FILE")" = "$groups_before" ] && pointing "$DIRS"; then ok
+else bad "and leaves the picker as it was" "rc: [$(cat "$RC" 2>/dev/null)] on: [$(pointed)] groups: [$(cat "$GROUPS_FILE")]"; fi
+
+# Shift-Tab selects too, and either key on a selected row takes it back.
+point_at "[TMUX] delta"
+T send-keys -t "$RUN" BTab
+selection_is "Shift-Tab selects a session row" "[TMUX] delta"
+point_at "[TMUX] delta"
+T send-keys -t "$RUN" Tab
+selection_is "Tab on a selected row deselects it" ""
+
+# ==========================================================================
+# With nothing selected, ctrl-t groups the session under the cursor
+# ==========================================================================
+point_at "[TMUX] delta"
+T send-keys -t "$RUN" C-t
+chooser_opens delta "with nothing selected, ctrl-t opens the chooser for the session under the cursor"
+T send-keys -t "$RUN" -l solo
+sleep 0.5
+T send-keys -t "$RUN" Enter
+in_group "that session joins the group chosen" delta "$FIX/d" solo
+closed_cleanly "the picker closes cleanly after grouping one"
+
+# ==========================================================================
+# A member whose session is gone is a session entry: it can be regrouped
+# ==========================================================================
+start_picker
+are_rows "setup: delta is under solo" \
+  "old|old ghost (missing)|trio|trio [TMUX] alpha|trio [TMUX] beta|trio [TMUX] gamma|solo|solo [TMUX] delta|$DIRS"
+tab_on ghost "old ghost (missing)"
+tab_on delta "solo [TMUX] delta"
+selection_is "Tab selects a gone member as well as a live one" "old ghost (missing)|solo [TMUX] delta"
+wipe
+T send-keys -t "$RUN" C-t
+chooser_opens "2 sessions" "ctrl-t opens the chooser for a gone member and a live one"
+T send-keys -t "$RUN" -l pair
+sleep 0.5
+T send-keys -t "$RUN" Enter
+in_group "the gone member moves to the new group, by its name and directory" ghost "$FIX/g" pair
+in_group "and the live one" delta "$FIX/d" pair
+said "the moves are said" "ghost moved from old to pair; old is gone now it is empty; delta moved from solo to pair"
+closed_cleanly "the picker closes cleanly after regrouping"
+
+# ==========================================================================
+# Enter goes to the row under the cursor, selection or not
+# ==========================================================================
+start_picker
+tab_on alpha "trio [TMUX] alpha"
+tab_on beta "trio [TMUX] beta"
+selection_is "setup: two rows are selected" "trio [TMUX] alpha|trio [TMUX] beta"
+point_at "trio [TMUX] gamma"
+T send-keys -t "$RUN" Enter
+closed_cleanly "Enter with rows selected leaves the picker cleanly"
+if until_ok 10 on gamma; then ok; else bad "Enter with rows selected goes to the row under the cursor" "client on: [$(current)]"; fi
+start_picker
+point_at "trio [TMUX] beta"
+T send-keys -t "$RUN" Enter
+closed_cleanly "Enter with nothing selected leaves the picker cleanly"
+if until_ok 10 on beta; then ok; else bad "Enter with nothing selected goes to the row under the cursor" "client on: [$(current)]"; fi
+
+# ==========================================================================
+# The live refresh keeps the selection
+# ==========================================================================
+start_picker
+tab_on alpha "trio [TMUX] alpha"
+tab_on gamma "trio [TMUX] gamma"
+selection_is "setup: two rows are selected" "trio [TMUX] alpha|trio [TMUX] gamma"
+live epsilon "$FIX/e"
+shows_epsilon() { rows | grep -qF '[TMUX] epsilon'; }
+until_ok 10 shows_epsilon || bad "setup: a new session appears while the picker is open" "rows: [$(rows)]"
+selection_is "a refresh that reloads the list keeps the selection" "trio [TMUX] alpha|trio [TMUX] gamma"
+groups_before="$(cat "$GROUPS_FILE")"
+T send-keys -t "$RUN" C-t
+chooser_opens "2 sessions" "ctrl-t after a refresh groups what was selected before it"
+T send-keys -t "$RUN" Escape
+closed_cleanly "Escape in the chooser closes the picker cleanly"
+check "Escape in the chooser changes no group" "$groups_before" "$(cat "$GROUPS_FILE")"
+check "nothing is left in the temp dir after Escape" "" "$(ls -A "$TMP")"
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
