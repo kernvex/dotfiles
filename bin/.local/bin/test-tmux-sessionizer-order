@@ -49,7 +49,9 @@ FIX="$WORK/fix"
 CONF="$WORK/config/tmux-sessionizer/tmux-sessionizer.conf"
 mkdir -p "$FIX/plain" "$FIX/dirs/attic" "$FIX/dirs/zinc" "$WORK/home" "$(dirname "$CONF")"
 
-T new-session -d -s host -c "$FIX/plain" -x 160 -y 45 "sleep 900" \
+# 240 wide: the preview takes the right 45%, and the walked directories, under a
+# long temporary path, have to fit whole in what is left.
+T new-session -d -s host -c "$FIX/plain" -x 240 -y 45 "sleep 900" \
   || { echo "could not start scratch server"; exit 1; }
 T set -g status off
 live() { T new-session -d -s "$1" -c "$FIX/plain" "sleep 900"; }
@@ -76,9 +78,10 @@ quit() {
 
 # The rows on screen, first to last, as short names: a session as its name, a
 # walked directory as `dir:<basename>`. With `sessions`, the sessions alone: a
-# query may also find letters scattered along a scratch directory's path.
+# query may also find letters scattered along a scratch directory's path. Each
+# row is cut where the preview's box begins: only the list is read.
 listing() { # [sessions]
-  T capture-pane -p -t "$RUN" | awk -v fix="$FIX/dirs/" -v only="${1:-}" '
+  T capture-pane -p -t "$RUN" | perl -CSD -pe 's/[\x{256D}\x{2502}\x{2570}].*//' | awk -v fix="$FIX/dirs/" -v only="${1:-}" '
     # The prompt, its query empty or not: tmux drops trailing blanks.
     /^>( |$)/ { prompt = NR }
     { text[NR] = $0 }
