@@ -42,8 +42,9 @@ export SHELL=/bin/sh
 SOCK="renames-e2e-$$-$RANDOM"
 T()     { tmux -L "$SOCK" -f /dev/null "$@"; }
 OUTER() { tmux -L "$SOCK-outer" -f /dev/null "$@"; }
+BARE()  { tmux -L "$SOCK-bare" -f /dev/null "$@"; }
 WORK="$(mktemp -d)"
-cleanup() { OUTER kill-server 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$WORK"; }
+cleanup() { OUTER kill-server 2>/dev/null; T kill-server 2>/dev/null; BARE kill-server 2>/dev/null; rm -rf "$WORK"; }
 trap cleanup EXIT
 
 PASS=0
@@ -149,10 +150,10 @@ printf '[api work]\nbeta\t%s\nalpha\t%s\ngamma\t%s\n\n[docs]\nalpha\t%s\n' \
 # Loading the lines on a machine with no store must not be a config error: a
 # server whose HOME has no store in it.
 mkdir -p "$WORK/nobody"
-HOME="$WORK/nobody" T new-session -d -s bare -c "$FIX/host" "sleep 900" || { echo "could not start scratch server"; exit 1; }
-T source-file "$WORK/hooks.tmux" >/dev/null 2>&1
+HOME="$WORK/nobody" BARE new-session -d -s bare -c "$FIX/host" "sleep 900" || { echo "could not start scratch server"; exit 1; }
+BARE source-file "$WORK/hooks.tmux" >/dev/null 2>&1
 check "the lines load quietly where no store is installed" 0 "$?"
-T kill-server; until_ok 5 sh -c "! tmux -L '$SOCK' has-session 2>/dev/null"
+BARE kill-server
 
 T new-session -d -s host -c "$FIX/host" -x 160 -y 45 "sleep 900" \
   || { echo "could not start scratch server"; exit 1; }
