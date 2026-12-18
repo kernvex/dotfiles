@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# Tests for session renames: renaming a tmux session, by `prefix $` or any other
+# way, carries its mark and its group membership to the new name, so that nothing
+# is orphaned. The store's rename, the hooks shipped in tmux.conf, and the
+# picker's rows after a real rename, with the REAL fzf.
+#
+#   ./test-tmux-sessionizer-renames                       the sessionizer the store's links lead to
+#   TMUX_SESSIONIZER=<path> ./test-tmux-sessionizer-renames    any other copy
+#
+# exit 0 = pass
+#
+# TOLD WHERE THE SCRIPT LIVES for the reason test-tmux-sessionizer-colours is: the
+# sessionizer is a submodule, empty in a fresh worktree. A path that leads nowhere
+# FAILS rather than skips. The store is the one beside this file.
+#
+# THE STORE IS NEVER THE REAL ONE. XDG_STATE_HOME and HOME point into a temp dir,
+# for this process and, because the hooks run the store through run-shell, which
+# the tmux SERVER spawns, for the server too: it is started with them in its
+# environment. A variable exported beside a client command never reaches run-shell.
+#
+# TWO SCRATCH SERVERS, NEVER THE LIVE ONE. The outer one holds a real client
+# attached to the inner, so `prefix $` is a real key press through a real client.
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+HERE="$(dirname "$SELF")"
+REPO="$(cd -P "$HERE/../../.." && pwd)"
+STORE="$HERE/tmux-sessionizer-store"
+TMUX_CONF="$REPO/tmux/.tmux.conf"
+SESSIONIZER="${TMUX_SESSIONIZER:-$HERE/tmux-sessionizer}"
+if [ ! -x "$SESSIONIZER" ]; then
+  echo "FAIL: no sessionizer at $SESSIONIZER — set TMUX_SESSIONIZER to the one under test" >&2
+  exit 1
+fi
+SESSIONIZER="$(cd -P "$(dirname "$SESSIONIZER")" && pwd)/$(basename "$SESSIONIZER")"
+command -v fzf >/dev/null 2>&1 || { echo "SKIP: no fzf, which the picker's rows need"; exit 0; }
+
+# Nobody's own config, state or fzf options get a say.
+unset TMUX TMUX_PANE FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND EDITOR VISUAL
+export SHELL=/bin/sh
+
+SOCK="renames-e2e-$$-$RANDOM"
+T()     { tmux -L "$SOCK" -f /dev/null "$@"; }
+OUTER() { tmux -L "$SOCK-outer" -f /dev/null "$@"; }
+BARE()  { tmux -L "$SOCK-bare" -f /dev/null "$@"; }
+WORK="$(mktemp -d)"
+cleanup() { OUTER kill-server 2>/dev/null; T kill-server 2>/dev/null; BARE kill-server 2>/dev/null; rm -rf "$WORK"; }
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+ok()  { PASS=$((PASS + 1)); }
+bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n        %s\n' "$1" "$2"; }
+check() { # <test name> <want> <got>
+  if [ "$2" = "$3" ]; then ok; else bad "$1" "want: [$(printf '%s' "$2" | cat -vt)]  got: [$(printf '%s' "$3" | cat -vt)]"; fi; }
+
+until_ok() { local d=$(( $(date +%s) + $1 )); shift
+  while [ "$(date +%s)" -lt "$d" ]; do "$@" && return 0; sleep 0.1; done; return 1; }
+
+# Physical, because mktemp answers through a symlink (/var is /private/var here).
+WORK="$(cd -P "$WORK" && pwd)"
+export HOME="$WORK/home" XDG_STATE_HOME="$WORK/state"
+MARKS="$XDG_STATE_HOME/tmux-sessionizer/marks"
+GROUPS_FILE="$XDG_STATE_HOME/tmux-sessionizer/groups"
+FIX="$WORK/fix"
+mkdir -p "$HOME" "$FIX/a" "$FIX/b" "$FIX/c" "$FIX/host" "$FIX/dirs/zinc"
+tab=$'\t'
+
+S() { "$STORE" "$@"; }
+
+# ==========================================================================
+# The store: rename <old> <new> <dir>
+# ==========================================================================
+# Marks: 1 alpha in a, 2 alpha in b (the same name, another directory), 3 empty,
+# 4 beta in a (a sibling in the same directory).
+mkdir -p "$(dirname "$MARKS")"
+printf 'alpha\t%s\nalpha\t%s\n\nbeta\t%s\n' "$FIX/a" "$FIX/b" "$FIX/a" > "$MARKS"
+S rename alpha omega "$FIX/a" >/dev/null; rc=$?
+check "a rename exits 0" 0 "$rc"
+check "the mark follows the rename, at its number; the same name elsewhere and a sibling do not" \
+  "1${tab}omega$tab$FIX/a"$'\n'"2${tab}alpha$tab$FIX/b"$'\n'"4${tab}beta$tab$FIX/a" "$(S marks list)"
+
+# Groups: alpha in a is the middle member of "api work"; alpha in b is in docs.
+printf '[api work] blue\nbeta\t%s\nalpha\t%s\ngamma\t%s\n\n[docs]\nalpha\t%s\n' \
+  "$FIX/a" "$FIX/a" "$FIX/c" "$FIX/b" > "$GROUPS_FILE"
+out="$(S rename alpha omega "$FIX/a")"; rc=$?
+check "a rename in a group exits 0" 0 "$rc"
+check "the member follows the rename, in its place; the same name elsewhere does not" \
+  "api work${tab}beta$tab$FIX/a"$'\n'"api work${tab}omega$tab$FIX/a"$'\n'"api work${tab}gamma$tab$FIX/c"$'\n'"docs${tab}alpha$tab$FIX/b" \
+  "$(S groups list)"
+check "the group keeps its colour" "api work${tab}blue"$'\n'"docs" "$(S groups names)"
+check "a rename says what it carried" "group api work" "$out"
+
+# Hand edits: the directory stays as written, ~/ and trailing / included, and a
+# rename that matches nothing leaves both files exactly as they were.
+mkdir -p "$HOME/x"
+printf 'alpha\t~/x/\n# a note\n' > "$MARKS"
+printf '# my groups\n[one]\nalpha\t~/x\nnot a member\n[two]\nbeta\t%s\n' "$FIX/b" > "$GROUPS_FILE"
+out="$(S rename alpha omega "$HOME/x")"
+check "both are said, the mark first" "mark 1"$'\n'"group one" "$out"
+check "a hand-written directory is kept as written in the marks" "omega$tab~/x/"$'\n'"# a note" "$(cat "$MARKS")"
+check "and in the groups" "omega$tab~/x" "$(grep '^omega' "$GROUPS_FILE")"
+marks_before="$(cat "$MARKS")" groups_before="$(cat "$GROUPS_FILE")"
+out="$(S rename nobody someone "$HOME/x")"; rc=$?
+check "a rename that matches nothing exits 0" 0 "$rc"
+check "and says nothing" "" "$out"
+check "and leaves the marks as they were" "$marks_before" "$(cat "$MARKS")"
+check "and the groups" "$groups_before" "$(cat "$GROUPS_FILE")"
+S rename omega omega "$HOME/x" >/dev/null; rc=$?
+check "a rename to the same name is no change" "0 $marks_before" "$rc $(cat "$MARKS")"
+S rename omega "" "$HOME/x" >/dev/null 2>&1;            check "a rename needs a new name" 2 "$?"
+S rename omega "a${tab}b" "$HOME/x" >/dev/null 2>&1;    check "a new name has no tab" 2 "$?"
+S rename omega other >/dev/null 2>&1;                   check "a rename needs a directory" 2 "$?"
+check "refusals change nothing" "$marks_before" "$(cat "$MARKS")"
+
+# Onto a name an entry in that directory already holds (its session gone, or
+# never renamed back): one pair, one mark, one group. The renamed session's
+# mark and group win, since they belonged to a live session; the other is the
+# same session now, and is dropped.
+printf 'stale\t%s\nalpha\t%s\n' "$FIX/a" "$FIX/a" > "$MARKS"
+printf '[old]\nstale\t%s\n\n[new]\nalpha\t%s\nbeta\t%s\n' "$FIX/a" "$FIX/a" "$FIX/b" > "$GROUPS_FILE"
+S rename alpha stale "$FIX/a" >/dev/null
+check "renaming onto a marked pair leaves one mark, the renamed one's" "2${tab}stale$tab$FIX/a" "$(S marks list)"
+check "and one membership, the renamed one's; the group left empty is gone" \
+  "new${tab}stale$tab$FIX/a"$'\n'"new${tab}beta$tab$FIX/b" "$(S groups list)"
+rm -f "$MARKS" "$GROUPS_FILE"
+S rename alpha omega "$FIX/a" >/dev/null
+check "a rename with no store yet makes no files" "" "$(ls "$XDG_STATE_HOME/tmux-sessionizer")"
+
+# ==========================================================================
+# A real rename, through the hooks shipped in tmux.conf
+# ==========================================================================
+# The lines are taken out of the shipped tmux.conf and loaded into a server that
+# knows nothing else. They name ~/.local/bin, which run-shell's shell expands
+# from the server's environment: the scratch HOME's, linked to the store beside
+# this file.
+mkdir -p "$HOME/.local/bin"
+ln -s "$STORE" "$HOME/.local/bin/tmux-sessionizer-store"
+grep -E '^(set-hook -g session-(created|renamed) |run-shell .*tmux-sessionizer-store )' "$TMUX_CONF" > "$WORK/hooks.tmux"
+check "tmux.conf hooks session renames and creations, and readies the sessions it finds" \
+  3 "$(wc -l < "$WORK/hooks.tmux" | tr -d ' ')"
+
+# Marks: 1 alpha in a, 2 alpha in b (no session: the same old name, another
+# directory), 3 empty, 4 gamma in c. Groups: "api work" holds beta in a (no
+# session), alpha in a and gamma in c; docs holds alpha in b.
+printf 'alpha\t%s\nalpha\t%s\n\ngamma\t%s\n' "$FIX/a" "$FIX/b" "$FIX/c" > "$MARKS"
+printf '[api work]\nbeta\t%s\nalpha\t%s\ngamma\t%s\n\n[docs]\nalpha\t%s\n' \
+  "$FIX/a" "$FIX/a" "$FIX/c" "$FIX/b" > "$GROUPS_FILE"
+
+# Loading the lines on a machine with no store must not be a config error: a
+# server whose HOME has no store in it.
+mkdir -p "$WORK/nobody"
+HOME="$WORK/nobody" BARE new-session -d -s bare -c "$FIX/host" "sleep 900" || { echo "could not start scratch server"; exit 1; }
+BARE source-file "$WORK/hooks.tmux" >/dev/null 2>&1
+check "the lines load quietly where no store is installed" 0 "$?"
+BARE kill-server
+
+T new-session -d -s host -c "$FIX/host" -x 160 -y 45 "sleep 900" \
+  || { echo "could not start scratch server"; exit 1; }
+T set -g status off
+T set -g display-time 30000
+live() { T new-session -d -s "$1" -c "$2" "sleep 900"; }
+# alpha is there before the hooks are, as every session is on a running server
+# when the config is reloaded; gamma comes after.
+live alpha "$FIX/a"
+T source-file "$WORK/hooks.tmux" || bad "the hook lines load" "tmux would not source them"
+live gamma "$FIX/c"
+OUTER new-session -d -x 160 -y 45 "tmux -L $SOCK attach -t host"
+attached() { [ -n "$(T list-clients -F x 2>/dev/null)" ]; }
+until_ok 10 attached || { echo "FAIL: no client attached to the scratch server"; exit 1; }
+
+current() { T list-clients -F '#{client_session}'; }
+on()      { [ "$(current)" = "$1" ]; }
+screen()  { OUTER capture-pane -p; }
+marks_are()  { [ "$(S marks list)" = "$1" ]; }
+groups_are() { [ "$(S groups list)" = "$1" ]; }
+marks_become() { # <test name> <marks list>
+  if until_ok 5 marks_are "$2"; then ok; else bad "$1" "want: [$2] marks: [$(S marks list)]"; fi; }
+groups_become() { # <test name> <groups list>
+  if until_ok 5 groups_are "$2"; then ok; else bad "$1" "want: [$2] groups: [$(S groups list)]"; fi; }
+untouched() { # <test name> <session>  -- no output, no message, no mode on its pane
+  if [ "$(T display -p -t "=$2:" '#{pane_in_mode}')" = 0 ] && [ -z "$(T capture-pane -p -t "=$2:" | tr -d ' \n')" ] \
+     && ! screen | grep -q 'returned'; then ok
+  else bad "$1" "in mode: [$(T display -p -t "=$2:" '#{pane_in_mode}')] pane: [$(T capture-pane -p -t "=$2:")] screen: [$(screen | grep -v '^ *$')]"; fi; }
+
+# --- rename-session, on a session that was there before the hooks ---
+T rename-session -t =alpha omega
+marks_become "rename-session carries the mark; alpha in another directory keeps its own" \
+  "1${tab}omega$tab$FIX/a"$'\n'"2${tab}alpha$tab$FIX/b"$'\n'"4${tab}gamma$tab$FIX/c"
+groups_become "and the group membership, in its place" \
+  "api work${tab}beta$tab$FIX/a"$'\n'"api work${tab}omega$tab$FIX/a"$'\n'"api work${tab}gamma$tab$FIX/c"$'\n'"docs${tab}alpha$tab$FIX/b"
+untouched "the hook says nothing" omega
+
+# --- and again: the name it was renamed to is the one renamed from ---
+T rename-session -t =omega sigma
+marks_become "a second rename carries the mark on" \
+  "1${tab}sigma$tab$FIX/a"$'\n'"2${tab}alpha$tab$FIX/b"$'\n'"4${tab}gamma$tab$FIX/c"
+groups_become "and the membership" \
+  "api work${tab}beta$tab$FIX/a"$'\n'"api work${tab}sigma$tab$FIX/a"$'\n'"api work${tab}gamma$tab$FIX/c"$'\n'"docs${tab}alpha$tab$FIX/b"
+
+# --- prefix $, typed through a real client, on a session made after the hooks ---
+T switch-client -t =gamma; until_ok 5 on gamma
+OUTER send-keys C-b '$'
+prompted() { screen | grep -q '(rename-session)'; }
+until_ok 5 prompted || bad "prefix \$ asks for the session's new name" "screen: [$(screen | grep -v '^ *$')]"
+OUTER send-keys C-u; OUTER send-keys -l delta; OUTER send-keys Enter
+if until_ok 5 on delta; then ok; else bad "prefix \$ renames the session" "client on: [$(current)]"; fi
+marks_become "prefix \$ carries the mark" \
+  "1${tab}sigma$tab$FIX/a"$'\n'"2${tab}alpha$tab$FIX/b"$'\n'"4${tab}delta$tab$FIX/c"
+groups_become "and the membership" \
+  "api work${tab}beta$tab$FIX/a"$'\n'"api work${tab}sigma$tab$FIX/a"$'\n'"api work${tab}delta$tab$FIX/c"$'\n'"docs${tab}alpha$tab$FIX/b"
+untouched "prefix \$ leaves the pane alone" delta
+
+# --- a session with nothing kept for it renames as it always did ---
+live plain "$FIX/b"
+marks_before="$(cat "$MARKS")" groups_before="$(cat "$GROUPS_FILE")"
+T rename-session -t =plain other
+sleep 1
+check "renaming an unmarked, ungrouped session changes no mark" "$marks_before" "$(cat "$MARKS")"
+check "nor any group" "$groups_before" "$(cat "$GROUPS_FILE")"
+check "and the session is renamed" "other" "$(T list-sessions -F '#{session_name}' | grep -x other)"
+
+# --- a grouped session that is not marked, so the picker lists it in its group ---
+mkdir -p "$FIX/d"
+live eps "$FIX/d"
+S groups join docs eps "$FIX/d" >/dev/null
+T rename-session -t =eps zeta
+groups_become "an unmarked member follows the rename too" \
+  "api work${tab}beta$tab$FIX/a"$'\n'"api work${tab}sigma$tab$FIX/a"$'\n'"api work${tab}delta$tab$FIX/c"$'\n'"docs${tab}alpha$tab$FIX/b"$'\n'"docs${tab}zeta$tab$FIX/d"
+
+# ==========================================================================
+# The picker, after the renames: the marks lead to the renamed sessions
+# ==========================================================================
+# The picker runs in a window of `host`, which makes host the current session.
+# A marked session is listed under Marks only, wearing its group's name as a
+# tag; a member that is not marked is listed under its group's header.
+CONF="$WORK/config/tmux-sessionizer/tmux-sessionizer.conf"
+mkdir -p "$(dirname "$CONF")"
+RC="$WORK/rc"
+start_picker() { # -> sets RUN
+  { printf 'TS_SEARCH_PATHS=(%q)\n' "$FIX/dirs"
+    printf '%s\n' "TS_STORE_COMMAND='~/.local/bin/tmux-sessionizer-store'"; } > "$CONF"
+  rm -f "$RC"
+  T switch-client -t '=host'
+  RUN="$(T new-window -P -F '#{pane_id}' -t host: -c "$FIX/host" \
+    "export HOME='$HOME' XDG_CONFIG_HOME='$WORK/config' XDG_CACHE_HOME='$WORK/cache' XDG_STATE_HOME='$XDG_STATE_HOME'; \
+     '$SESSIONIZER' 2>/dev/null; echo \$? > '$RC'")"
+  until_ok 15 listed
+}
+listed()   { T capture-pane -p -t "$RUN" 2>/dev/null | grep -q 'dirs/zinc'; }
+# Every row up to the preview's box (its top corner, its side, its bottom corner).
+list_half() { perl -CSD -pe 's/(?:\e\[[0-9;:]*m)*[\x{256D}\x{2502}\x{2570}].*//'; }
+# The rows on screen, first to last, joined by |, as fzf draws them after its
+# gutter. fzf lists from the prompt outwards, so a row's place is its distance
+# from the prompt line, whichever way the picker faces.
+rows() {
+  T capture-pane -p -t "$RUN" 2>/dev/null | list_half | awk '
+    /^>( |$)/ { prompt = NR }
+    { text[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        t = text[i]
+        if (sub(/^▌ /, "", t) == 0) continue
+        sub(/ *$/, "", t)
+        printf "%d %s\n", (i > prompt ? i - prompt : prompt - i), t
+      }
+    }' | sort -n | cut -d' ' -f2- | paste -sd'|' -
+}
+has_rows() { [ "$(rows)" = "$1" ]; }
+finished() { [ -s "$RC" ]; }
+
+if start_picker; then ok; else bad "the picker draws" "pane: [$(T capture-pane -p -t "$RUN")]"; fi
+want="Marks|1 api work [TMUX] sigma|2 docs alpha|3|4 api work [TMUX] delta|api work|api work beta|docs|docs [TMUX] zeta|[TMUX] other|$FIX/dirs/zinc"
+if until_ok 5 has_rows "$want"; then ok
+else bad "the picker lists the renamed sessions in their marks and groups; alpha in the other directory is still its own" "rows: [$(rows)]"; fi
+T send-keys -t "$RUN" Escape
+until_ok 10 finished
+check "the picker closes cleanly" 0 "$(cat "$RC" 2>/dev/null)"
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
