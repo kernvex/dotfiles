@@ -49,3 +49,26 @@ rule speaks for are drawn plain, either the feature left with a bump or the rule
 nothing. A rule command that fails says nothing in the picker, and with `TS_LOG=file` the
 log file records which command it was and what went wrong. Nothing more is added to the
 picker, neither a footer row nor a message.
+
+## Addendum, 2026-12-18: the tells for the side panel
+
+The side panel (the 2026-12-18 spec) shipped this way, feature by feature. Each has a tell
+already in the picker, so nothing more is drawn for it:
+
+- **Preview**: the panel beside the list (below it when the terminal is narrow). A picker
+  with no panel has lost it.
+- **Conversation state**: a glyph (`!`, `?`, `●`, `◐`) before a session holding a
+  conversation. A session where Claude is plainly running but no glyph is drawn has lost
+  it, or its seat lacks the hooks (the spec's Further Notes).
+- **Marks**: the `Marks` header and the footer's `1-9  jump to mark` and `ctrl-o  edit
+  marks`.
+- **Groups**: the group headers, the dim group name before each member, a coloured group's
+  tinted header, and the footer's `ctrl-t  group`.
+- **Oldest-first order**: the order itself. A session made after the others is listed last
+  among the sessions, not in its alphabetical place; one landing by name has lost it.
+- **Live refresh**: the list moving while the picker is open. A session made, killed or
+  renamed while it is open shows within about a second, and a glyph turns from `◐` to `●`
+  as a turn ends. A list that only changes when the picker is reopened has lost it.
+- **The first choosable row**: Ctrl-f then Enter goes to mark 1 (or the first row Enter
+  acts on), not nowhere. A picker that opens with the cursor on the `Marks` header has
+  lost it.

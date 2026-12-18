@@ -132,18 +132,7 @@ RULES_FILE="$CONFIG_DIR/colour-rules"
 case "$(cd -P "$CONFIG_DIR" && pwd)/" in
   "$HOME_DIR"/*) ok ;;
   *) bad "the config folder is outside the repo" "it is $(cd -P "$CONFIG_DIR" && pwd)"
-     # --------------------------------------------------------------------------
-# Marks: the store the config names is the one the bin package installs.
-# --------------------------------------------------------------------------
-mkdir -p "$HOME_DIR/.local/bin"
-ln -s "$HERE/tmux-sessionizer-store" "$HOME_DIR/.local/bin/tmux-sessionizer-store"
-HOME="$HOME_DIR" "$HERE/tmux-sessionizer-store" marks toggle bare "$HOME_DIR/work/bench" >/dev/null
-marked_first() { screen | perl -CSD -pe 's/[\x{256D}\x{2502}\x{2570}].*//' | grep '^. 1 \[TMUX\] bare *$' >/dev/null; }
-open_picker
-if until_ok 5 marked_first; then ok; else bad "the configured store's marks are listed" "pane: [$(screen)]"; fi
-said_nothing "with a mark"
-
-printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"; exit 1 ;;
+     printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"; exit 1 ;;
 esac
 
 # The hues are the plain words the other colours are read against.

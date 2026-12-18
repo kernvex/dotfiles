@@ -29,6 +29,11 @@
 #   Every push verifies `#{pane_title}` ends with the resolved name within
 #   TIMEOUT seconds, retries once, and exits 1 (with a display-message) on
 #   failure to confirm.
+#   --from-hook and --from-track type without the empty-prompt gate: they run
+#   once, from a hook, with no later poll to retry from, and the gate needs a
+#   stamped *your turn*, which a seat without the state hooks never has. So a
+#   window renamed while a draft sits in Claude's input box has `/rename`
+#   typed after the draft.
 #
 # Sanitising follows tmux-session-here exactly: tmux treats `.` and `:` as
 # target-spec separators, so they become underscores; anything else outside
