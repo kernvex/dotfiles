@@ -148,12 +148,14 @@ event() { hook "$1" < "$FIXTURES/events/$2.json"; }
 # --------------------------------------------------------------------------
 start_picker() { # [extra config]  -> RUN, RC
   # PICKER_SHELL: the shell fzf runs the refresh with, /bin/sh unless told.
+  # PICKER_PATH: the PATH it runs with.
   { printf 'TS_SEARCH_PATHS=(%q)\n' "$FIX/walk"; printf '%s\n' "${1:-}"; } > "$CONF"
   RC="$WORK/rc"; rm -f "$RC"
   T switch-client -t '=host' 2>/dev/null
   RUN="$(T new-window -P -F '#{pane_id}' -t host: -c "$FIX/plain" \
     "export HOME='$HOME_DIR' XDG_CONFIG_HOME='$WORK/config' XDG_CACHE_HOME='$WORK/cache' \
-       XDG_STATE_HOME='$STATE' TMPDIR='$TMP' EDITOR=true SHELL='${PICKER_SHELL:-/bin/sh}'; \
+       XDG_STATE_HOME='$STATE' TMPDIR='$TMP' EDITOR=true SHELL='${PICKER_SHELL:-/bin/sh}' \
+       PATH='${PICKER_PATH:-$PATH}'; \
      '$SESSIONIZER' 2> '$WORK/err'; echo \$? > '$RC'")"
   until_ok 15 listed
 }
@@ -239,6 +241,23 @@ if ! list | grep -F 'walk/bench' >/dev/null; then ok
 else bad "a refresh does not walk the directories again" "list: [$(list)]"; fi
 leave Escape Escape
 T kill-session -t cruets
+
+# A directory's preview that takes longer than a second still draws: a refresh
+# redraws the preview of a session, never one still being made for a directory.
+# git here answers `status` after a second and a half, as in a large repo.
+mkdir -p "$FIX/walk/kiln" "$WORK/slow-git"
+git -C "$FIX/walk/kiln" init -q -b glaze
+REAL_GIT="$(command -v git)"
+printf '#!/bin/sh
+case " $* " in *" status "*) sleep 1.5 ;; esac
+exec %q "$@"
+' "$REAL_GIT" > "$WORK/slow-git/git"
+chmod +x "$WORK/slow-git/git"
+PICKER_PATH="$WORK/slow-git:$PATH" start_picker
+T send-keys -t "$RUN" -l 'kiln'
+if until_ok 8 eval 'preview | grep -F glaze >/dev/null'; then ok
+else bad "a directory's preview slower than a second still draws" "preview: [$(preview)]"; fi
+leave Escape Escape
 
 # ==========================================================================
 # The cursor stays on its session across a refresh that moves the rows.
