@@ -36,8 +36,8 @@ Modes:
 
 The watcher, one per tmux server:
   - follows each conversation pane: a pane whose foreground is Claude (the
-    version-number process name, or `claude`, as claude-tmux-name detects it)
-    and that carries @claude_transcript, stamped by the SessionStart hook;
+    version-number process name, as the state readers and the pills detect
+    it) and that carries @claude_transcript, stamped by the SessionStart hook;
   - polls about once a second, reading a transcript only when its size or
     modification time changed, and then only the bytes appended since;
   - stamps what it read onto the pane (the interface for other readers):
@@ -253,12 +253,9 @@ def push_timeout():
 
 
 def is_claude(command):
-    """The detector claude-tmux-name uses: the native binary is named after its version."""
-    return command == "claude" or command[:1].isdigit()
-
-
-def is_claude_strict(command):
-    """The guard state readers use (ADR 0016): a version number, not a bare `claude`."""
+    """Claude is the pane's foreground: the native binary is named after its
+    version. The one detector the state readers, the pills and the picker use
+    (ADR 0016); a bare `claude`, a shell wrapper's name, is not taken for it."""
     return command[:1].isdigit()
 
 
@@ -286,7 +283,7 @@ def can_type(tmux, pane):
     now = tmux("display", "-p", "-t", pane, SEP.join(
         ["#{pane_current_command}", "#{@claude_state}", "#{pane_in_mode}"]))
     fields = now.stdout.rstrip("\n").split(SEP)
-    if now.returncode != 0 or len(fields) != 3 or not is_claude_strict(fields[0]) \
+    if now.returncode != 0 or len(fields) != 3 or not is_claude(fields[0]) \
             or fields[1] != YOUR_TURN or fields[2] == "1":
         return False
     screen = tmux("capture-pane", "-e", "-p", "-t", pane)
@@ -338,7 +335,7 @@ class Watcher:
             self.tmux("set", "-pu", "-t", pane, option)
 
     def stamp_colour(self, pane, colour):
-        self.stamp(pane, "@claude_colour", "" if colour in (None, "default") else colour)
+        self.stamp(pane, "@claude_colour", stamped(colour))
 
     def poll(self, conversations):
         for pane in list(self.panes):
@@ -404,7 +401,7 @@ class Watcher:
         want = self.groups.colour_of(info.session, info.session_path)
         self.follow_wanted(pane, info, followed, want)
         push = self.pushes.get(pane)
-        if not (is_claude_strict(info.command) and info.state == YOUR_TURN) or info.in_mode:
+        if not (is_claude(info.command) and info.state == YOUR_TURN) or info.in_mode:
             if push is not None:
                 push.new_turn()     # owed still: tried afresh at the next turn
             return
