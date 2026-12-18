@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""claude-tmux-probe: catch a change in Claude's transcript format the day it lands.
+
+The handle and colour sync reads Claude's end out of its transcript (ADR 0017),
+a format Claude Code calls internal. This repeats the measurements that
+decision rests on, against the real Claude, on an isolated tmux server:
+
+  1. a temporary directory, and a tmux server on its own socket with no config
+     (`-f /dev/null`), started with a scrubbed environment;
+  2. Claude started there with a known session id, in safe mode and with the
+     user's settings left out (`--safe-mode --setting-sources project,local`),
+     so none of the user's hooks, plugins or MCP servers run in it, this
+     probe's own trigger included;
+  3. `/color cyan`, `/color default`, `/rename <probe name>` typed in;
+  4. after each, the transcript's newest agent-color / custom-title (read by
+     `claude-tmux-watch --read`, the reader the sync itself uses) and, after
+     the rename, the pane title;
+  5. `/exit`, `claude --resume`, and the name and colour checked again: the
+     pane title carries the name back, the transcript is still the one file
+     and still reads the name and `default`. ("The colour survived" is the
+     reset surviving, since the spec's order ends on `/color default`;
+     nothing is re-appended on resume, so the transcript is what carries it.)
+  6. the server killed, the directory removed, and the conversation's files
+     under the projects directory removed, so nothing is left in /resume.
+
+Only local commands are typed, so no model call is made. A command is sent
+(Enter) only after the input line shows exactly that command; anything else
+fails the probe as "could not drive", and the server is killed with the line
+unsent.
+
+What it cannot avoid leaving, in Claude's own shared files (never edited
+here, since other Claude processes rewrite them): the commands typed, in
+~/.claude/history.jsonl (CLAUDE_CODE_SKIP_PROMPT_HISTORY would keep them out,
+but on 2.1.352 it turns transcript saving off too), and one entry for the
+probe's directory in ~/.claude.json's projects. The directory has a fixed
+name, so that stays one entry, not one per run.
+
+A pass records the version as verified. A failure names the drifted
+assertion in the log and in a tmux message on the server that started it,
+and records the version as failed, so it is not re-probed at every start.
+
+Usage:
+  claude-tmux-probe [--tmp DIR]
+        By hand: probe the `claude` on PATH now, whatever state says. Steps
+        go to stderr. Exit 0 pass, 1 drift, 2 when a probe is already running.
+        DIR is where the temporary directory is made (default
+        ${XDG_CACHE_HOME:-~/.cache}/claude-tmux). It must be inside a folder
+        Claude already trusts (the home directory is): the probe answers only
+        the dialogs listed in DIALOGS, so a folder-trust dialog fails it as
+        "could not drive".
+  claude-tmux-probe --on-start
+        From the SessionStart hook (claude-tmux-track): if the running Claude
+        Code version is neither verified nor already failed, start the probe
+        detached and return at once. Silent; always exits 0.
+
+State, under ${XDG_STATE_HOME:-~/.local/state}/claude-tmux/:
+  probe-verified   the last version that passed
+  probe-failed     the last version that drifted (not re-probed on start)
+  probe.log        one line per run: time, version, pass | drift and what
+  probe-last-run   the steps and screens of the last run, for diagnosis
+
+The running version is the binary Claude ran the hook from
+($CLAUDE_CODE_EXECPATH, else the hook's version-named ancestor process): the
+native install names each binary after its version, and that same binary is
+the one probed, so the version compared, probed and recorded is one thing.
+
+Test seam: $CLAUDE_TMUX_PROBE_CHECK, when set, is run in place of the live
+check, with the binary to probe as its argument. Exit 0 is a pass; any other
+exit is drift, named by its last line of output.
+"""
+import fcntl
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+# Beside this file's real path, not on PATH: ~/.local/bin is stowed from the
+# main clone, which may hold an older reader than the probe beside it.
+WATCH = os.path.join(HERE, "claude-tmux-watch")
+HOME = os.path.expanduser("~")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
+                     "claude-tmux")
+VERIFIED = os.path.join(STATE, "probe-verified")
+FAILED = os.path.join(STATE, "probe-failed")
+LOG = os.path.join(STATE, "probe.log")
+LAST_RUN = os.path.join(STATE, "probe-last-run")
+LOCK = os.path.join(STATE, "probe.lock")
+VERSION = re.compile(r"^\d+\.\d+\.\d+$")
+# Set in the probe's own Claude: a backstop so that, whatever settings it
+# loads, its SessionStart never tracks it or starts another probe.
+GUARD = "CLAUDE_TMUX_PROBE"
+TIMEOUT = 240          # seconds for the whole live check
+
+
+# ---------------------------------------------------------------- state
+
+def read_state(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def write_state(path, value):
+    os.makedirs(STATE, exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        f.write(value + "\n")
+    os.replace(tmp, path)
+
+
+def settled(version):
+    """Already probed: passed, or failed and reported once."""
+    return version in (read_state(VERIFIED), read_state(FAILED))
+
+
+def claim():
+    """One probe at a time: an flock the kernel drops when we die."""
+    os.makedirs(STATE, exist_ok=True)
+    handle = open(LOCK, "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+# ---------------------------------------------------------------- which Claude
+
+def running_claude():
+    """(version, binary) of the Claude that ran this hook, or None."""
+    exe = os.environ.get("CLAUDE_CODE_EXECPATH", "")
+    if VERSION.match(os.path.basename(exe)):
+        return os.path.basename(exe), exe
+    pid = os.getppid()
+    for _ in range(12):
+        r = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                           capture_output=True, text=True)
+        parts = r.stdout.strip().split(None, 1)
+        if r.returncode != 0 or len(parts) != 2:
+            return None
+        ppid, comm = parts
+        if VERSION.match(os.path.basename(comm)):
+            return os.path.basename(comm), comm
+        if ppid in ("0", "1"):
+            return None
+        pid = int(ppid)
+    return None
+
+
+def claude_on_path():
+    """(version, binary) of the `claude` a person would run, or None."""
+    found = shutil.which("claude")
+    if not found:
+        return None
+    binary = os.path.realpath(found)
+    name = os.path.basename(binary)
+    if VERSION.match(name):
+        return name, binary
+    r = subprocess.run([binary, "--version"], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=30)
+    words = r.stdout.split()
+    if r.returncode == 0 and words and VERSION.match(words[0]):
+        return words[0], binary
+    return None
+
+
+# ---------------------------------------------------------------- reporting
+
+def say(text):
+    sys.stderr.write(text + "\n")
+    sys.stderr.flush()
+    try:
+        with open(LAST_RUN, "a") as f:
+            f.write(text + "\n")
+    except OSError:
+        pass
+
+
+def log(version, outcome):
+    os.makedirs(STATE, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write("%s\t%s\t%s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S%z"), version, outcome))
+
+
+def tell(sock, text):
+    """Show text to every client of the tmux server at sock, until a key."""
+    if not sock:
+        return
+    r = subprocess.run(["tmux", "-S", sock, "list-clients", "-F", "#{client_name}"],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    for client in r.stdout.split():
+        subprocess.run(["tmux", "-S", sock, "display-message", "-c", client, "-d", "0",
+                        text.replace("#", "##")],
+                       capture_output=True, stdin=subprocess.DEVNULL)
+
+
+def probe(version, binary, sock, base):
+    """Run the check, then record and report. Returns (passed, what)."""
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(LAST_RUN, "w") as f:
+            f.write("claude-tmux-probe %s: Claude Code %s (%s)\n"
+                    % (time.strftime("%Y-%m-%dT%H:%M:%S%z"), version, binary))
+    except OSError:
+        pass
+    passed, what = run_check(binary, base)
+    if passed:
+        write_state(VERIFIED, version)
+        if read_state(FAILED) == version:
+            os.remove(FAILED)
+        log(version, "pass")
+    else:
+        write_state(FAILED, version)
+        log(version, "drift\t" + what)
+        shown = LOG.replace(HOME, "~", 1)
+        tell(sock, "claude-tmux-probe: Claude Code %s drifted: %s (see %s)" % (version, what, shown))
+    return passed, what
+
+
+def run_check(binary, base):
+    override = os.environ.get("CLAUDE_TMUX_PROBE_CHECK")
+    if override:
+        r = subprocess.run([override, binary], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL)
+        if r.returncode == 0:
+            return True, ""
+        lines = [l for l in r.stdout.splitlines() if l.strip()]
+        return False, lines[-1] if lines else "check exited %d" % r.returncode
+    return LiveCheck(binary, base).run()
+
+
+# ---------------------------------------------------------------- the live check
+
+class Drift(Exception):
+    """An assertion about Claude's behaviour failed: the message names it."""
+
+
+class Timeout(Exception):
+    pass
+
+
+# Claude's input line: the prompt sign between two horizontal rules (the top
+# one carries the conversation's name once it has one). A selection dialog,
+# and the slash-command menu under the input box, mark the chosen option with
+# the same sign, but never between two rules. The probe's commands are one
+# line each, so the input box is always exactly that one line.
+PROMPT = re.compile(r"^\s*[❯>]\s?(.*?)\s*[│|]?\s*$")
+RULE = re.compile(r"^\s*─{3,}")
+# Dialogs the probe may meet, each answered by a key that refuses or
+# dismisses. Any other dialog fails the probe as "could not drive".
+#   - An ancestor directory's CLAUDE.md importing a file outside the probe's
+#     directory (the user's own ~/.claude/CLAUDE.md, seen as the home
+#     directory's project memory): Escape disables the imports. Safe mode
+#     does not stop this dialog; it is asked once per directory.
+DIALOGS = (("Allow external CLAUDE.md file imports", "Escape"),)
+
+
+class LiveCheck:
+    def __init__(self, binary, base):
+        self.binary = binary
+        self.base = base
+        self.sid = str(uuid.uuid4())
+        self.name = "drift-probe-" + self.sid[:6]
+        self.sock = "claude-tmux-probe-%d" % os.getpid()
+        self.config = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+        self.pane = None
+
+    # -- plumbing
+
+    def tmux(self, *args, env=None):
+        return subprocess.run(["tmux", "-L", self.sock] + list(args), env=env,
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
+
+    def screen(self):
+        return self.tmux("capture-pane", "-p", "-t", self.pane).stdout
+
+    def show(self, label):
+        say("---- screen: %s ----\n%s\n----" % (label, self.screen().rstrip()))
+
+    def fmt(self, f):
+        return self.tmux("display", "-p", "-t", self.pane, f).stdout.rstrip("\n")
+
+    def until(self, seconds, test):
+        deadline = time.time() + seconds
+        while True:
+            value = test()
+            if value:
+                return value
+            if time.time() > deadline:
+                return None
+            time.sleep(0.25)
+
+    def prompt_text(self):
+        """Text on Claude's input line, or None when no input line shows."""
+        found = None
+        lines = self.screen().splitlines()
+        for above, line, below in zip(lines, lines[1:], lines[2:]):
+            m = PROMPT.match(line)
+            if m and RULE.match(above) and RULE.match(below):
+                found = m.group(1)
+        return found
+
+    def read(self):
+        """(handle, colour) from the transcript, as the sync reads it."""
+        try:
+            with open(self.transcript, "rb") as f:
+                data = f.read()
+        except OSError:
+            return None
+        r = subprocess.run([sys.executable, WATCH, "--read"], input=data, capture_output=True)
+        if r.returncode != 0:
+            raise Drift("could not drive: %s --read failed" % WATCH)
+        handle, _, colour = r.stdout.decode().rstrip("\n").partition("\t")
+        return handle, colour
+
+    # -- driving
+
+    def launch(self, *args):
+        """Start Claude in a fresh window and wait for its prompt."""
+        r = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "probe",
+                      "-c", self.dir, "--", self.binary, *args)
+        self.pane = r.stdout.strip()
+        if r.returncode != 0 or not self.pane:
+            raise Drift("could not drive: tmux could not start Claude (%s)" % r.stderr.strip())
+        self.ready("start" if "--session-id" in args else "resume")
+
+    def ready(self, label):
+        """Wait for an input line on a screen that has stopped changing.
+
+        The line need not be empty: an idle prompt can show placeholder text,
+        which capture-pane cannot tell from typed text. type() checks that
+        what it typed is exactly what the line then shows.
+        """
+        deadline = time.time() + 60
+        last, since = None, time.time()
+        while time.time() < deadline:
+            if self.fmt("#{pane_dead}") == "1":
+                self.show(label)
+                raise Drift("could not drive: Claude exited at %s" % label)
+            text = self.screen()
+            for marker, key in DIALOGS:
+                if marker in text and self.prompt_text() is None:
+                    say("dialog %r: pressing %s" % (marker, key))
+                    self.tmux("send-keys", "-t", self.pane, key)
+                    time.sleep(1)
+                    break
+            if text != last:
+                last, since = text, time.time()
+            elif self.prompt_text() is not None and time.time() - since >= 1.0:
+                self.show(label)
+                return
+            time.sleep(0.25)
+        self.show(label)
+        raise Drift("could not drive: no prompt at %s" % label)
+
+    def type(self, command):
+        """Type a local command and send it, only if the input shows exactly it."""
+        self.tmux("send-keys", "-t", self.pane, "-l", command)
+        if not self.until(5, lambda: self.prompt_text() == command):
+            self.show("typing " + command)
+            raise Drift("could not drive: the input line never showed %r" % command)
+        self.tmux("send-keys", "-t", self.pane, "Enter")
+        say("typed: " + command)
+
+    def expect(self, seconds, test, what):
+        got = self.until(seconds, test)
+        if not got:
+            self.show(what)
+            raise Drift(what)
+
+    def expect_read(self, want_handle, want_colour, what):
+        def test():
+            got = self.read()
+            if got is None:
+                return False
+            handle, colour = got
+            return ((want_handle is None or handle == want_handle) and
+                    (want_colour is None or colour == want_colour))
+        if not self.until(10, test):
+            got = self.read()
+            if got is None:
+                elsewhere = self.find_transcript()
+                raise Drift("transcript path: none at %s%s" % (
+                    self.transcript, " (found at %s)" % elsewhere if elsewhere else ""))
+            raise Drift("%s (transcript reads handle %r, colour %r)" % (what, got[0], got[1]))
+
+    def title_ends_with_name(self):
+        return self.fmt("#{pane_title}").rstrip().endswith(self.name)
+
+    def exit(self, label):
+        self.ready(label)
+        self.type("/exit")
+        self.expect(20, lambda: self.fmt("#{pane_dead}") == "1",
+                    "/exit: Claude did not exit (%s)" % label)
+
+    # -- the probe
+
+    def run(self):
+        old = signal.signal(signal.SIGALRM, self._timeout)
+        signal.alarm(TIMEOUT)
+        try:
+            self.setup()
+            self.steps()
+            say("PASS")
+            return True, ""
+        except Drift as e:
+            say("DRIFT: %s" % e)
+            return False, str(e)
+        except Timeout:
+            say("DRIFT: could not drive: timed out after %ds" % TIMEOUT)
+            return False, "could not drive: timed out after %ds" % TIMEOUT
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+            self.cleanup()
+
+    def _timeout(self, *_):
+        raise Timeout()
+
+    def setup(self):
+        os.makedirs(self.base, exist_ok=True)
+        # A fixed name, made fresh each run: Claude keeps a per-directory
+        # entry in its config file, and one fixed path means one entry, not
+        # one per probe. Leftovers of a crashed run are this probe's own.
+        self.dir = os.path.join(os.path.realpath(self.base), "claude-tmux-probe")
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.makedirs(self.dir)
+        self.project = os.path.join(self.config, "projects", re.sub(r"[^A-Za-z0-9-]", "-", self.dir))
+        self.transcript = os.path.join(self.project, self.sid + ".jsonl")
+        say("directory: %s\nsession: %s\nname: %s\ntranscript: %s"
+            % (self.dir, self.sid, self.name, self.transcript))
+        env = {"HOME": HOME, "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+               "USER": os.environ.get("USER", ""), "LOGNAME": os.environ.get("LOGNAME", ""),
+               "LANG": os.environ.get("LANG") or "en_US.UTF-8", "TERM": "xterm-256color",
+               "SHELL": "/bin/sh", GUARD: "1"}
+        # Not CLAUDE_CODE_SKIP_PROMPT_HISTORY: on 2.1.352 it turns off
+        # transcript saving altogether, which is what this probe reads.
+        for key in ("TMPDIR", "CLAUDE_CONFIG_DIR"):
+            if os.environ.get(key):
+                env[key] = os.environ[key]
+        r = self.tmux("-f", "/dev/null", "new-session", "-d", "-s", "probe",
+                      "-x", "200", "-y", "50", "sleep 3600", env=env)
+        if r.returncode != 0:
+            raise Drift("could not drive: no isolated tmux server (%s)" % r.stderr.strip())
+        # Keep a pane after Claude exits, so /exit is seen and resume reuses it.
+        self.tmux("set-option", "-g", "remain-on-exit", "on")
+
+    def steps(self):
+        sources = ("--safe-mode", "--setting-sources", "project,local")
+        self.launch("--session-id", self.sid, *sources)
+
+        self.type("/color cyan")
+        self.expect_read(None, "cyan", "agent-color: /color cyan left no agent-color cyan")
+        self.ready("after /color cyan")
+        self.type("/color default")
+        self.expect_read(None, "default", "agent-color: /color default left no agent-color default")
+        self.ready("after /color default")
+        self.type("/rename " + self.name)
+        self.expect_read(self.name, None, "custom-title: /rename left no custom-title %s" % self.name)
+        self.expect(10, self.title_ends_with_name,
+                    "pane title: does not show the /rename name %s" % self.name)
+        self.exit("before resume")
+
+        self.tmux("kill-pane", "-t", self.pane)
+        self.launch("--resume", self.sid, *sources)
+        self.expect(15, self.title_ends_with_name,
+                    "resume: pane title does not show the name %s" % self.name)
+        self.expect_read(self.name, "default", "resume: transcript lost the name or colour")
+        others = [f for f in os.listdir(self.project)
+                  if f.endswith(".jsonl") and f != self.sid + ".jsonl"]
+        if others:
+            raise Drift("resume: wrote a second transcript %s" % ", ".join(others))
+        self.exit("after resume")
+
+    def find_transcript(self):
+        projects = os.path.join(self.config, "projects")
+        try:
+            for d in os.listdir(projects):
+                path = os.path.join(projects, d, self.sid + ".jsonl")
+                if os.path.exists(path):
+                    return path
+        except OSError:
+            pass
+        return None
+
+    def cleanup(self):
+        self.tmux("kill-server")
+        if getattr(self, "dir", None):
+            shutil.rmtree(self.dir, ignore_errors=True)
+        transcript = getattr(self, "transcript", None)
+        if not transcript:
+            return
+        if not os.path.exists(transcript):
+            transcript = self.find_transcript() or transcript
+        project = os.path.dirname(transcript)
+        if os.path.isdir(project):
+            say("project directory: %s\n  holds: %s" % (project, ", ".join(sorted(os.listdir(project)))))
+        # Only what is keyed by this probe's session id is removed, then the
+        # directory if nothing else is in it: never a directory wholesale.
+        for path in (transcript, os.path.join(project, self.sid)):
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            elif os.path.exists(path):
+                os.remove(path)
+        for path in (os.path.join(project, "memory"), project):
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+        if os.path.isdir(project):
+            say("left in place (not this probe's): %s" % ", ".join(sorted(os.listdir(project))))
+        # Claude's per-session side files, each named by the session id.
+        for sub in ("file-history", "session-env", "todos", "shell-snapshots", "debug", "tasks"):
+            parent = os.path.join(self.config, sub)
+            try:
+                names = os.listdir(parent)
+            except OSError:
+                continue
+            for n in names:
+                if self.sid in n:
+                    path = os.path.join(parent, n)
+                    say("removing %s" % path)
+                    if os.path.isdir(path) and not os.path.islink(path):
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        os.remove(path)
+        # Its task-output directory, named after the probe's project.
+        side = os.path.join("/private/tmp", "claude-%d" % os.getuid(), os.path.basename(project))
+        if os.path.isdir(side):
+            say("removing %s" % side)
+            shutil.rmtree(side, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- entry points
+
+def detach(argv):
+    """Re-run this file with argv, out of the hook's session, every fd closed."""
+    if os.fork():
+        os.wait()
+        return
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    os.execv(sys.executable, [sys.executable, os.path.realpath(__file__)] + argv)
+
+
+def on_start():
+    if os.environ.get(GUARD):
+        return 0
+    found = running_claude()
+    if not found:
+        return 0
+    version, binary = found
+    if settled(version):
+        return 0
+    sock = os.environ.get("TMUX", "").split(",")[0]
+    detach(["--trigger", version, binary, sock])
+    return 0
+
+
+def trigger(version, binary, sock):
+    held = claim()
+    if held is None:
+        return 0                    # another start of this version is probing it
+    if settled(version):
+        return 0                    # it finished while we were starting
+    probe(version, binary, sock, default_base())
+    return 0
+
+
+def default_base():
+    return os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"),
+                        "claude-tmux")
+
+
+def by_hand(argv):
+    base = default_base()
+    if argv[:1] == ["--tmp"] and len(argv) > 1:
+        base = argv[1]
+    elif argv:
+        sys.stderr.write("usage: claude-tmux-probe [--tmp DIR] | --on-start\n")
+        return 2
+    found = claude_on_path()
+    if not found:
+        sys.stderr.write("claude-tmux-probe: no claude on PATH with a version\n")
+        return 2
+    version, binary = found
+    held = claim()
+    if held is None:
+        sys.stderr.write("claude-tmux-probe: a probe is already running\n")
+        return 2
+    sock = os.environ.get("TMUX", "").split(",")[0]
+    passed, what = probe(version, binary, sock, base)
+    if passed:
+        print("Claude Code %s: pass" % version)
+        return 0
+    print("Claude Code %s drifted: %s" % (version, what))
+    return 1
+
+
+def main(argv):
+    if argv[1:2] == ["--on-start"]:
+        try:
+            return on_start()
+        except Exception:
+            return 0                # a hook must never fail a launch
+    if argv[1:2] == ["--trigger"] and len(argv) == 5:
+        return trigger(argv[2], argv[3], argv[4])
+    return by_hand(argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
