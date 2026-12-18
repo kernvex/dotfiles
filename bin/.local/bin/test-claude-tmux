@@ -1056,28 +1056,7 @@ split_conversation() { # <window-id> <uuid> — prints the new pane id
   printf '%s\n' "$pane"
 }
 
-# The conversation colour is stamped for other readers (the window pills read
-# it), so this one pane option is the interface under test, not an internal:
-# Claude's colour name, unset when there is none or it was reset.
-colour_of() { T show -pv -t "$1" @claude_colour 2>/dev/null; }
-colour_is() { [ "$(colour_of "$1")" = "$2" ]; }
-
-t_watch_stamps_the_conversation_colour() {
-  local pane uuid=13000000-0000-4000-8000-000000000007
-  pane="$(conversation "$uuid")"
-  assert_eq "a new conversation has no colour" "" "$(colour_of "$pane")"
-  in_claude "$pane" "/color cyan"
-  if until_ok 3 colour_is "$pane" cyan; then ok; else
-    fail "/color in Claude is stamped on its pane within about two seconds"
-  fi
-  in_claude "$pane" "/color default"
-  if until_ok 3 colour_is "$pane" ""; then ok; else
-    fail "/color default clears the stamped colour"
-    printf '        got: %s\n' "$(colour_of "$pane")"
-  fi
-}
-
-t_watch_resumed_colour_is_stamped_not_acted_on() {
+t_watch_resumed_name_is_not_acted_on() {
   local pane uuid=13000000-0000-4000-8000-000000000008 tr
   # A resumed conversation: its transcript already holds a name and colour
   # (real lines from the capture), and the window is named something else.
@@ -1085,10 +1064,9 @@ t_watch_resumed_colour_is_stamped_not_acted_on() {
   sed -n 1,3p "$FIXTURES/transcript/title-and-colour-lines.jsonl" > "$tr"
   pane="$(conversation "$uuid")"
   T rename-window -t "$pane" lid
-  if until_ok 3 colour_is "$pane" cyan; then ok; else
-    fail "a resumed conversation's colour is stamped"
-  fi
-  sleep 1.5
+  # The watcher reads the transcript within about a second of the hook; its
+  # colour reaching the pill is test-tmux-window-pills' to check.
+  sleep 2.5
   assert_eq "a resumed conversation's old name does not rename the window" lid \
     "$(T display -p -t "$pane" '#{window_name}')"
 }
@@ -1294,8 +1272,7 @@ main() {
   t_watch_returning_claude_does_not_replay_old_renames
   t_watch_rename_pins_the_name_under_the_shipped_format
   t_watch_split_window_follows_its_first_conversation
-  t_watch_stamps_the_conversation_colour
-  t_watch_resumed_colour_is_stamped_not_acted_on
+  t_watch_resumed_name_is_not_acted_on
   t_revive_prefers_pane_option
   t_revive_types_manifest_uuid
   t_revive_guards_live_claude

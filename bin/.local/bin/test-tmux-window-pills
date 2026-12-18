@@ -36,6 +36,7 @@ unset TMUX TMUX_PANE
 HERE="$(cd -P "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 REPO="$(cd -P "$HERE/../../.." && pwd)"
 CONF="$REPO/tmux/.tmux.conf"
+FIXTURES="$REPO/test-fixtures/claude-code-2.1.352"
 [ -f "$CONF" ] || { echo "cannot find tmux.conf at $CONF"; exit 1; }
 [ -d "$HOME/.tmux/plugins/tmux" ] || { echo "the catppuccin plugin is not installed under ~/.tmux/plugins"; exit 1; }
 
@@ -131,17 +132,22 @@ label_of()  { pill "$1" "$2" | cut -d' ' -f2; }
 transcript_of() { printf '%s' "$SCRATCH/.claude/projects/-scratch/$1.jsonl"; }
 is_mock() { [ "$(T display -p -t "$1" '#{pane_current_command}')" = 2.1.999 ]; }
 track() { # <pane> <uuid> — the SessionStart hook, run as Claude runs it
-  local tr; tr="$(transcript_of "$2")"
+  local tr rc; tr="$(transcript_of "$2")"
   printf '{"session_id":"%s","transcript_path":"%s","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' \
     "$2" "$tr" "$SCRATCH" \
     | TMUX="$SOCKPATH,0,0" TMUX_PANE="$1" PATH="$SHIM:$PATH" "$HERE/claude-tmux-track" >/dev/null
+  rc=$?
+  # The hook contract: a hook always exits 0, or Claude shows its failure.
+  [ "$rc" -eq 0 ] || setup_fail "claude-tmux-track exits 0 at SessionStart (it exited $rc)"
 }
-claude_in() { # <pane> — start a conversation in a shell pane (it outlives Claude)
+claude_in() { # <pane> [lines] — start a conversation in a shell pane (it outlives Claude)
   # One conversation per pane, so the pane id names it (a counter would not
-  # survive the $(…) subshells these run in).
+  # survive the $(…) subshells these run in). [lines] are already in its
+  # transcript, as a resumed conversation's are.
   local uuid tr
   uuid="$(printf '14000000-0000-4000-8000-%012d' "${1#%}")"
   tr="$(transcript_of "$uuid")"; mkdir -p "$(dirname "$tr")"
+  [ -z "${2:-}" ] || printf '%s\n' "$2" > "$tr"
   T send-keys -t "$1" "PATH=$SHIM:\$PATH MOCK_TRANSCRIPT=$tr MOCK_SESSION_ID=$uuid 2.1.999" Enter
   until_ok 5 is_mock "$1" || setup_fail "the mock Claude runs in $1"
   track "$1" "$uuid"
@@ -155,6 +161,7 @@ conversation() { # [colour] — a new window holding a conversation; prints its 
 }
 in_claude() { T send-keys -t "$1" -l "$2"; T send-keys -t "$1" Enter; }
 pill_moved() { [ "$(pill "$1" inactive)" != "$2" ]; }
+pill_is()    { [ "$(pill "$1" inactive)" = "$2" ]; }
 colour() { # <pane> <colour> — typed into Claude, read back by the watcher
   local before; before="$(pill "$1" inactive)"
   in_claude "$1" "/color $2"
@@ -304,7 +311,33 @@ t_colour_left_behind_by_a_dead_claude_is_not_worn() {
     "$(shell_pill active)" "$(pill "$pane" active)"
 }
 
+t_colour_default_is_orange_again() {
+  # /color default resets the conversation's colour: its pill is an
+  # uncoloured one again.
+  local plain pane
+  plain="$(conversation)"
+  pane="$(conversation cyan)"
+  expect_ne "setup: the conversation wears cyan" "$(pill "$plain" inactive)" "$(pill "$pane" inactive)"
+  colour "$pane" default
+  expect_eq "after /color default its pill is orange again" \
+    "$(pill "$plain" inactive)" "$(pill "$pane" inactive)"
+}
+
+t_resumed_colour_is_worn() {
+  # A resumed conversation's transcript already holds its colour (real lines
+  # from the 2.1.352 capture: cyan). Nothing is typed, and its pill wears it.
+  local cyan pane
+  cyan="$(conversation cyan)"
+  pane="$(T new-window -d -P -F '#{pane_id}' -t pills -c "$SCRATCH" bash)"
+  claude_in "$pane" "$(sed -n 1,3p "$FIXTURES/transcript/title-and-colour-lines.jsonl")"
+  until_ok 4 pill_is "$pane" "$(pill "$cyan" inactive)" || true
+  expect_eq "a resumed conversation's pill wears the colour its transcript holds" \
+    "$(pill "$cyan" inactive)" "$(pill "$pane" inactive)"
+}
+
 t_allowed_colour_is_worn
+t_colour_default_is_orange_again
+t_resumed_colour_is_worn
 t_windows_without_a_conversation_are_unchanged
 t_colour_left_behind_by_a_dead_claude_is_not_worn
 t_pill_follows_the_active_pane
