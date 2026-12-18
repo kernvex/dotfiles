@@ -558,6 +558,15 @@ for extra in '' "TS_COLOUR_RULES=('name:gamma:green')"; do
   quit
 done
 
+# --- With no marks the list opens on a group's header: the cursor starts on the
+# first row Enter acts on, its first member ---
+mv "$MARKS" "$MARKS.aside"
+start_picker
+if until_ok 5 pointing "web [TMUX] gamma"; then ok
+else bad "with no marks the cursor starts on the first group's first member, not its header" "on: [$(pointed)]"; fi
+quit
+mv "$MARKS.aside" "$MARKS"
+
 # --- The live refresh rebuilds the sections, and follows a change to them ---
 start_picker
 sleep 2.5

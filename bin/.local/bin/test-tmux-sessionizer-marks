@@ -62,6 +62,11 @@ export HOME="$WORK/home" XDG_STATE_HOME="$WORK/state"
 MARKS="$XDG_STATE_HOME/tmux-sessionizer/marks"
 FIX="$WORK/fix"
 mkdir -p "$HOME" "$FIX/a" "$FIX/b" "$FIX/c" "$FIX/d" "$FIX/host" "$FIX/dirs/zinc"
+# ctrl-y copies through pbcopy, found on the picker's PATH: this stand-in keeps
+# what it was given in a file, so the real clipboard is never touched.
+mkdir -p "$WORK/stubs"
+printf '#!/bin/sh\ncat > %s/clipboard\n' "$WORK" > "$WORK/stubs/pbcopy"
+chmod +x "$WORK/stubs/pbcopy"
 
 repo_before="$(git -C "$REPO" status --porcelain --untracked-files=all 2>/dev/null)"
 
@@ -204,7 +209,7 @@ start_picker() { # [extra config]  -> sets RUN, RC
   RC="$WORK/rc"; rm -f "$RC"
   T switch-client -t '=host'
   RUN="$(T new-window -P -F '#{pane_id}' -t host: -c "$FIX/host" \
-    "export HOME='$HOME' XDG_CONFIG_HOME='$WORK/config' XDG_CACHE_HOME='$WORK/cache' XDG_STATE_HOME='$XDG_STATE_HOME'; \
+    "export HOME='$HOME' XDG_CONFIG_HOME='$WORK/config' XDG_CACHE_HOME='$WORK/cache' XDG_STATE_HOME='$XDG_STATE_HOME' PATH='$WORK/stubs':\"\$PATH\"; \
      '$SESSIONIZER' 2>/dev/null; echo \$? > '$RC'")"
   until_ok 15 listed
 }
@@ -264,12 +269,21 @@ done
 
 # --- The current session, marked: in its place, dimmed, not choosable ---
 start_picker
-if pointing "Marks" && [ "$(dress '1 [TMUX] alpha')" = "$(dress '[TMUX] beta')" ] \
+# The cursor starts on the first row Enter acts on, never on the header.
+if pointing "1 [TMUX] alpha"; then ok; else bad "the cursor starts on the first choosable row" "on: [$(pointed)]"; fi
+T send-keys -t "$RUN" Down
+until_ok 5 pointing "Marks" || bad "setup: the cursor reaches the header" "on: [$(pointed)]"
+# Compared away from the cursor, which fzf paints with colours of its own.
+if [ "$(dress '1 [TMUX] alpha')" = "$(dress '[TMUX] beta')" ] \
    && [ "$(dress '2 [TMUX] host')" != "$(dress '1 [TMUX] alpha')" ]; then ok
 else bad "the current marked session is drawn apart, and the other marks as any session" \
   "alpha: [$(dress '1 [TMUX] alpha')] beta: [$(dress '[TMUX] beta')] host: [$(dress '2 [TMUX] host')]"; fi
 T send-keys -t "$RUN" Enter
 if open_still && on host; then ok; else bad "Enter on the header does nothing" "rc: [$(cat "$RC" 2>/dev/null)] client on: [$(current)]"; fi
+rm -f "$WORK/clipboard"
+T send-keys -t "$RUN" C-y
+if open_still && [ ! -e "$WORK/clipboard" ]; then ok
+else bad "ctrl-y on the header does nothing" "rc: [$(cat "$RC" 2>/dev/null)] clipboard: [$(cat "$WORK/clipboard" 2>/dev/null)]"; fi
 T send-keys -t "$RUN" Up Up
 if until_ok 5 pointing "2 [TMUX] host"; then ok; else bad "the cursor reaches the current mark" "on: [$(pointed)]"; fi
 T send-keys -t "$RUN" Enter
@@ -291,12 +305,10 @@ until_ok 5 queried ""
 leave 4
 if until_ok 10 on gamma; then ok; else bad "a digit on an empty box switches the client to that mark" "client on: [$(current)]"; fi
 
-# --- Enter on a mark is a jump like any other ---
+# --- Enter on a mark is a jump like any other: Ctrl-f then Enter goes to mark 1 ---
 start_picker
-T send-keys -t "$RUN" Up
-until_ok 5 pointing "1 [TMUX] alpha"
 leave Enter
-if until_ok 10 on alpha; then ok; else bad "Enter on a mark switches to it" "client on: [$(current)]"; fi
+if until_ok 10 on alpha; then ok; else bad "Enter straight away switches to the first mark" "client on: [$(current)]"; fi
 
 # --- No marks: no header, no empty section, and digits are typed ---
 rm -f "$MARKS"
@@ -367,6 +379,8 @@ if until_ok 10 edited_on_tty; then ok
 else bad "with EDITOR unset, ctrl-o opens nvim" "on a tty: [$(cat "$WORK/edited-on-tty" 2>/dev/null)] pane: [$(T capture-pane -p -t "$RUN" 2>&1 | grep -v '^ *$')]"; fi
 are_rows "a mark written by hand into a new file is listed at its line" \
   "Marks|1|2 [TMUX] beta|[TMUX] alpha|[TMUX] gamma|[TMUX] delta|$DIRS"
+if until_ok 5 pointing "2 [TMUX] beta"; then ok
+else bad "the cursor starts past the header and an empty number" "on: [$(pointed)]"; fi
 quit
 
 # ==========================================================================
@@ -490,6 +504,13 @@ said "Enter on a mark whose name is taken elsewhere says where each is" \
 unchanged "Enter on a clash opens nothing"
 T send-keys -t "$RUN" Down
 if until_ok 5 pointing "2 kept"; then ok; else bad "the cursor reaches a mark with no session" "on: [$(pointed)]"; fi
+# Its line is a bare name; what ctrl-y copies is the directory the mark names.
+rm -f "$WORK/clipboard"
+leave C-y
+check "ctrl-y on a mark with no session copies its directory" "$W/kept" "$(cat "$WORK/clipboard" 2>/dev/null)"
+start_picker
+T send-keys -t "$RUN" Up
+until_ok 5 pointing "2 kept"
 leave Enter
 if until_ok 10 on kept; then ok; else bad "Enter on a mark whose session is gone goes there" "client on: [$(current)]"; fi
 check "Enter reopens it in the mark's directory" "kept $W/kept" \
