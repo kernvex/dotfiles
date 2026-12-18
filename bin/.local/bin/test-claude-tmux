@@ -134,6 +134,10 @@ setup() {
   SCRATCH="$(mktemp -d /tmp/claude-tmux-test.XXXXXX)"
   # Canonicalize SCRATCH to resolve /tmp → /private/tmp symlink on macOS
   SCRATCH="$(cd -P "$SCRATCH" && pwd)"
+  # Every claude-tmux script keeps its state under XDG_STATE_HOME: pinned for
+  # the whole suite, so a call made without sut never follows a caller's value
+  # into real state.
+  export XDG_STATE_HOME="$SCRATCH/.local/state"
   SHIM="$SCRATCH/bin"; mkdir -p "$SHIM"
   # Mock claude. Named 2.1.999 so #{pane_current_command} starts with a digit,
   # exactly like the real native binary — and compiled, not a `#!/usr/bin/env
