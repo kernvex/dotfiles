@@ -171,16 +171,37 @@ SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 OTHER_ESCAPE = re.compile(r"\x1b(\[[0-9;:?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|.)")
 
 
+def dimmed(dim, params):
+    """Whether text is dim after an SGR with these parameters.
+
+    A colour's own arguments are skipped: in 38;5;n and 38;2;r;g;b (and 48,
+    58 for background and underline) a 2, 0 or 22 is a number, not dim or a
+    reset.
+    """
+    if ":" in params:               # 38:2::r:g:b: the colour is one parameter
+        params = ";".join(p for p in params.split(";") if ":" not in p)
+    codes = (params or "0").split(";")
+    i = 0
+    while i < len(codes):
+        code = codes[i]
+        if code in ("38", "48", "58"):
+            kind = codes[i + 1] if i + 1 < len(codes) else ""
+            i += 3 if kind == "5" else 5 if kind == "2" else 2
+            continue
+        if code in ("", "0", "22"):
+            dim = False
+        elif code == "2":
+            dim = True
+        i += 1
+    return dim
+
+
 def undimmed(line):
     """The line's text with its escapes and its dim (SGR 2) text taken out."""
     out, dim, at = [], False, 0
     for m in SGR.finditer(line):
         out.append("" if dim else OTHER_ESCAPE.sub("", line[at:m.start()]))
-        for code in (m.group(1) or "0").replace(":", ";").split(";"):
-            if code in ("", "0", "22"):
-                dim = False
-            elif code == "2":
-                dim = True
+        dim = dimmed(dim, m.group(1))
         at = m.end()
     out.append("" if dim else OTHER_ESCAPE.sub("", line[at:]))
     return "".join(out)

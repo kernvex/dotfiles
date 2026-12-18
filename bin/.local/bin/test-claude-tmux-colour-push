@@ -95,6 +95,17 @@ check "a dialog in place of the input box: no input line" "1:" "$(input_of < "$W
 { printf '%s\n' "$RULE" $'\e[39m❯'"$NBSP"'first line' '  second line' "$RULE"; } > "$WORK/two.screen"
 check "a draft of two lines: no input line it can vouch for" "1:" "$(input_of < "$WORK/two.screen")"
 check "a shell: no input line" "1:" "$(printf '$ ls\nfoo  bar\n$ \n' | input_of)"
+# A colour's own arguments are not attributes: 38;2;r;g;b and 38;5;n carry
+# numbers (2, 0, 22) that would otherwise read as dim or as a reset.
+TRUE_RULE=$'\e[38;2;136;136;136m────────────────────────────────────────\e[39m'
+check "truecolour rules around an empty prompt" "0:" \
+  "$(printf '%s\n' "$TRUE_RULE" $'\e[39m❯'"$NBSP" "$TRUE_RULE" | input_of)"
+check "a draft after a truecolour code is a draft" "0:half" \
+  "$(screen_of $'\e[38;2;0;2;0mhalf' | input_of)"
+check "a draft after colour 2 of 256 is a draft" "0:half" \
+  "$(screen_of $'\e[38;5;2mhalf' | input_of)"
+check "a draft after a background 2;0;22 is a draft" "0:half" \
+  "$(screen_of $'\e[48;2;2;0;22mhalf' | input_of)"
 
 # ==========================================================================
 # The world

@@ -13,8 +13,9 @@ decision rests on, against the real Claude, on an isolated tmux server:
      probe's own trigger included;
   3. its fresh, empty input line read as empty (by `claude-tmux-watch
      --input`, the reader the watcher's pushes wait on: read wrong, a push
-     would never be typed, or would be typed over a draft); then
-     `/color cyan`, `/color default`, `/rename <probe name>` typed in;
+     would never be typed, or would be typed over a draft), and again under
+     the coloured bar after `/color cyan`; `/color cyan`, `/color default`,
+     `/rename <probe name>` typed in;
   4. after each, the transcript's newest agent-color / custom-title (read by
      `claude-tmux-watch --read`, the reader the sync itself uses) and, after
      the rename, the pane title;
@@ -477,6 +478,8 @@ class LiveCheck:
         self.type("/color cyan")
         self.expect_read(None, "cyan", "agent-color: /color cyan left no agent-color cyan")
         self.ready("after /color cyan")
+        self.expect(5, lambda: self.prompt_text() == "",
+                    "input line: an empty prompt under a coloured bar does not read as empty")
         self.type("/color default")
         self.expect_read(None, "default", "agent-color: /color default left no agent-color default")
         self.ready("after /color default")
