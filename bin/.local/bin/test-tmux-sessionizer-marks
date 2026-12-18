@@ -357,6 +357,8 @@ R resolve kept >/dev/null 2>&1; check "an entry needs a directory" 2 "$?"
 # gone, 5 the current session's name, in another directory ---
 printf '%s\t%s\n' alpha "$FIX/a" kept "$W/kept" clash "$W/clash" gone "$W/gone" host "$W/clash" > "$MARKS"
 marks_before="$(cat "$MARKS")"
+# A session the picker reopens is set up as one it opens from a directory is.
+printf 'touch %q\n' "$WORK/hydrated" > "$W/kept/.tmux-sessionizer"
 
 start_picker
 T send-keys -t "$RUN" 2
@@ -365,6 +367,9 @@ check "the session it goes to is reopened in the mark's directory" "kept $W/kept
   "$(T list-sessions -F '#{session_name} #{session_path}' | grep '^kept ')"
 if until_ok 10 finished && [ "$(cat "$RC")" = 0 ]; then ok
 else bad "a revival closes the picker cleanly" "exit status: [$(cat "$RC" 2>/dev/null || echo none)]"; fi
+if until_ok 10 test -e "$WORK/hydrated"; then ok
+else bad "a reopened session sources its directory's .tmux-sessionizer" "no marker at $WORK/hydrated"; fi
+rm -f "$W/kept/.tmux-sessionizer"
 # Back to host first: a client whose session is killed is detached, and the outer
 # server goes with it.
 T switch-client -t '=host'; until_ok 5 on host
@@ -377,18 +382,21 @@ unchanged() { # <test name>
   else bad "$1" "rc: [$(cat "$RC" 2>/dev/null)] on: [$(current)] query: [$(query)] marks: [$(cat "$MARKS")]"; fi; }
 said() { # <test name> <text>
   if until_ok 5 toasted "$2"; then ok; else bad "$1" "screen: [$(OUTER capture-pane -p | grep -v '^ *$')]"; fi; }
+# A message stays up for display-time, so the one before is replaced first: a
+# refusal that says nothing must not pass on what an earlier one said.
+wipe() { T display-message -c "$(T list-clients -F '#{client_name}' | head -1)" "(no message)"; until_ok 5 toasted '(no message)'; }
 
 start_picker
 before="$(sessions)"
-T send-keys -t "$RUN" 3
+wipe; T send-keys -t "$RUN" 3
 said "a digit on a mark whose name is taken elsewhere says where each is" \
   'clash is already a session in ~/work/elsewhere, not ~/work/clash'
 unchanged "a refused jump opens nothing and leaves the picker as it was"
-T send-keys -t "$RUN" 5
+wipe; T send-keys -t "$RUN" 5
 said "the current session's name in another directory is a clash too" \
   "host is already a session in ${FIX/#$HOME/\~}/host, not ~/work/clash"
 unchanged "a clash with the current session opens nothing"
-T send-keys -t "$RUN" 4
+wipe; T send-keys -t "$RUN" 4
 said "a digit on a mark whose directory is gone says so" '~/work/gone no longer exists'
 unchanged "a mark whose directory is gone is kept, and nothing is opened"
 quit
@@ -407,12 +415,12 @@ until_ok 5 queried ""
 
 T send-keys -t "$RUN" Up Up Up Up
 until_ok 5 pointing "4 gone (missing)"
-T send-keys -t "$RUN" Enter
+wipe; T send-keys -t "$RUN" Enter
 said "Enter on a mark whose directory is gone says so" '~/work/gone no longer exists'
 unchanged "Enter on a mark whose directory is gone keeps it, and opens nothing"
 T send-keys -t "$RUN" Down
 until_ok 5 pointing "3 clash"
-T send-keys -t "$RUN" Enter
+wipe; T send-keys -t "$RUN" Enter
 said "Enter on a mark whose name is taken elsewhere says where each is" \
   'clash is already a session in ~/work/elsewhere, not ~/work/clash'
 unchanged "Enter on a clash opens nothing"
