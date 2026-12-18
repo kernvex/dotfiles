@@ -49,7 +49,8 @@ The watcher, one per tmux server:
                          the pane's foreground is still Claude (ADR 0016).
   - acts on a CHANGE of value, never on a value merely being there: a new
     handle goes through claude-tmux-name --from-claude (the collision rule,
-    the window rename, the push-back); a new colour is read back into its
+    the window rename, the push-back, typed only into an empty prompt: when
+    it was not, it is run again at a later poll); a new colour is read back into its
     group: see "The colour read back" below.
     Claude re-appends unchanged values after turns, which therefore do
     nothing, and a window renamed from tmux is never reverted by a stale line.
@@ -268,7 +269,7 @@ class Watcher:
     def __init__(self, sock):
         self.sock = sock
         self.panes = {}      # pane id -> Followed
-        self.children = []   # running claude-tmux-name processes
+        self.children = []   # (process, pane, handle): running claude-tmux-name
         self.pushes = {}     # pane id -> Push, for a colour owed
         self.typed = {}      # pane id -> [(colour, until)]: typed here, not yet read back
         self.resets = {}     # pane id -> Reset: /color default owed
@@ -342,7 +343,30 @@ class Watcher:
         self.groups.refresh()
         for pane, info in conversations.items():
             self.push_colour(pane, info, self.panes[pane])
-        self.children = [c for c in self.children if c.poll() is None]
+        self.retry_renames(conversations)
+
+    def retry_renames(self, conversations):
+        """Run a /rename push-back again once the prompt it waited on is empty.
+
+        claude-tmux-name --from-claude exits 3 when it found Claude's prompt
+        not empty (a draft, a dialog, not at *your turn*) and typed nothing.
+        The handle is owed until it is typed or a newer /rename replaces it.
+        """
+        running = []
+        for child, pane, handle in self.children:
+            code = child.poll()
+            if code is None:
+                running.append((child, pane, handle))
+            elif code == 3:
+                self.renames[pane] = handle
+        self.children = running
+        for pane, handle in list(self.renames.items()):
+            followed = self.panes.get(pane)
+            if pane not in conversations or followed is None or followed.handle != handle:
+                del self.renames[pane]
+            elif not any(p == pane for _, p, _ in self.children) and can_type(self.tmux, pane):
+                del self.renames[pane]
+                self.adopt(pane, handle)
 
     def push_colour(self, pane, info, followed):
         """Type the group's colour into the pane if it is owed and the prompt is empty."""
@@ -466,9 +490,9 @@ class Watcher:
             return
         env = dict(os.environ, TMUX=self.sock + ",0,0")
         env.pop("TMUX_PANE", None)
-        self.children.append(subprocess.Popen(
+        self.children.append((subprocess.Popen(
             [NAMER, "--from-claude", pane, handle], env=env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL))
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL), pane, handle))
 
 
 class Pane:

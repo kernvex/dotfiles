@@ -21,7 +21,11 @@
 #                          result differs from what was typed (a collision
 #                          walked it to -2, or sanitising changed it), pushes
 #                          `/rename <result>` back so both ends match. Never
-#                          touches the session name.
+#                          touches the session name. The push-back is typed
+#                          only when Claude's prompt is empty (at *your turn*,
+#                          no draft, no dialog: claude-tmux-watch --can-type);
+#                          otherwise nothing is typed and it exits 3, and the
+#                          watcher runs it again at a later poll.
 #   Every push verifies `#{pane_title}` ends with the resolved name within
 #   TIMEOUT seconds, retries once, and exits 1 (with a display-message) on
 #   failure to confirm.
@@ -148,9 +152,19 @@ rename_window() { # <window-id> <name> — a rename that does not echo back
   { sleep 1; tmux set -wu -t "$1" @claude_naming 2>/dev/null; } &
 }
 
-push_rename() { # <pane> <name> <where> — type /rename, verify by pane title
+# Claude's prompt is empty, so a command may be typed into it now. A draft
+# typed during a turn is still in the input box when it ends; a /rename
+# typed then would be sent with it as a prompt.
+prompt_empty() { # <pane>
+  "${BASH_SOURCE[0]%/*}/claude-tmux-watch" --can-type "$1"
+}
+
+push_rename() { # <pane> <name> <where> [gated] — type /rename, verify by pane title
   local pane="$1" final="$2" title deadline try
   for try in 1 2; do
+    if [ -n "${4:-}" ] && ! prompt_empty "$pane"; then
+      return 3                  # not typed: the caller tries again later
+    fi
     tmux send-keys -t "$pane" -l "/rename $final"
     tmux send-keys -t "$pane" Enter
     deadline=$(( $(date +%s) + TIMEOUT ))
@@ -199,7 +213,7 @@ adopt() { # <pane> <typed> — Claude's /rename becomes the window's name
     rename_window "$wid" "$final"
   fi
   [ "$final" = "$typed" ] && return 0
-  push_rename "$pane" "$final" "$(tmux display -p -t "$pane" '#{session_name}:#{window_index}')"
+  push_rename "$pane" "$final" "$(tmux display -p -t "$pane" '#{session_name}:#{window_index}')" gated
 }
 
 case "${1:-}" in

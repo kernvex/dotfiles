@@ -57,6 +57,10 @@ build_mock() { # <output-path> answer|deaf — compile a mock claude binary
   # which Claude re-appends the block with the current values. The
   # transcript is $MOCK_TRANSCRIPT, created on first write, as Claude does
   # (it does not exist yet at SessionStart). The deaf mock answers nothing.
+  # Both draw Claude's input box as 2.1.352 does (a prompt sign between two
+  # rules, the cursor parked on it), so that text typed and not sent stands
+  # on its input line as a draft does, and record every line they receive in
+  # $MOCK_LOG when it is set.
   local out="$1" mode="$2" dir answers
   # mktemp -d, not mktemp /tmp/…XXXXXX.c: BSD mktemp only replaces TRAILING
   # X's, so that made one literal shared file, and a failed build (or two
@@ -72,6 +76,11 @@ build_mock() { # <output-path> answer|deaf — compile a mock claude binary
 #include <stdlib.h>
 #include <string.h>
 static char name[1024] = "", colour[64] = "";
+#define RULE "\033[38;5;244m────────────────────────────────────────\033[39m"
+static void draw(void) {
+  printf("\033[H\033[2J" RULE "\n\033[39m❯\302\240\n" RULE "\n\033[2;3H");
+  fflush(stdout);
+}
 static void append(const char *type, const char *key, const char *value) {
   const char *path = getenv("MOCK_TRANSCRIPT");
   const char *sid = getenv("MOCK_SESSION_ID");
@@ -84,8 +93,14 @@ static void append(const char *type, const char *key, const char *value) {
 }
 int main(void) {
   char line[4096];
+  const char *log = getenv("MOCK_LOG");
+  draw();
   while (fgets(line, sizeof(line), stdin)) {
     line[strcspn(line, "\n")] = '\0';
+    if (log && *log) {
+      FILE *f = fopen(log, "a");
+      if (f) { fprintf(f, "%s\n", line); fclose(f); }
+    }
     if ($answers && strncmp(line, "/rename ", 8) == 0) {
       snprintf(name, sizeof(name), "%s", line + 8);
       append("custom-title", "customTitle", name);
@@ -104,6 +119,7 @@ int main(void) {
     } else if (strcmp(line, "quit") == 0) {
       return 0;
     }
+    draw();
   }
   return 0;
 }
@@ -810,17 +826,20 @@ t_read_truncated_last_line() {
 # A conversation as production makes one: the mock runs in a window, and its
 # SessionStart hook input (carrying transcript_path, which does not exist yet)
 # goes through claude-tmux-track, which starts the watcher.
-conversation() { # <session-uuid> — prints the pane id
+conversation() { # <session-uuid> [MOCK_LOG=<file>] — prints the pane id
   # The window is left unnamed (automatic-rename on), as a plain `claude`
   # starts: a window named up front would have track push that name into
-  # Claude, which is the tmux end's business, not the watcher's.
+  # Claude, which is the tmux end's business, not the watcher's. Its
+  # SessionStart also goes through the state hook, as Claude's does: a name
+  # is pushed back only into a conversation at *your turn*.
   local uuid="$1" pane tr
   tr="$(transcript_of "$uuid")"
   mkdir -p "$(dirname "$tr")"
   pane="$(T new-window -P -F '#{pane_id}' -t main -c "$SCRATCH" \
-    "PATH=$SHIM:$PATH MOCK_TRANSCRIPT=$tr MOCK_SESSION_ID=$uuid 2.1.999")"
+    "PATH=$SHIM:$PATH MOCK_TRANSCRIPT=$tr MOCK_SESSION_ID=$uuid ${2:-} 2.1.999")"
   until_ok 3 is_mock "$pane"
   hook_json "$uuid" "$SCRATCH" "$tr" | SUT_PANE="$pane" sut claude-tmux-track >/dev/null
+  hook_json "$uuid" "$SCRATCH" "$tr" | SUT_PANE="$pane" sut claude-tmux-state >/dev/null
   printf '%s\n' "$pane"
 }
 is_mock() { [ "$(T display -p -t "$1" '#{pane_current_command}')" = 2.1.999 ]; }
@@ -862,6 +881,27 @@ t_watch_colliding_rename_walks_and_pushes_back() {
   assert_eq "Claude's end now holds the resolved name" kettle-2 "$(newest_handle "$uuid")"
   assert_eq "the window holding the handle keeps it" kettle \
     "$(T list-windows -t main -F '#{window_name}' | grep -x kettle)"
+}
+
+t_watch_push_back_waits_for_an_empty_prompt() {
+  local pane uuid=13000000-0000-4000-8000-000000000010 log="$SCRATCH/mock-10.log"
+  # A draft typed after the /rename stays in Claude's input box: the
+  # push-back typed then would send the draft with it as a prompt.
+  T new-window -t main -n ladle -c "$SCRATCH" bash
+  pane="$(conversation "$uuid" "MOCK_LOG=$log")"
+  in_claude "$pane" "/rename ladle"
+  T send-keys -t "$pane" -l "half a thought"
+  if until_ok 3 window_is "$pane" ladle-2; then ok; else
+    fail "with a draft in Claude's input box, the window still takes the resolved name"
+    printf '        got: %s\n' "$(T display -p -t "$pane" '#{window_name}')"
+  fi
+  sleep 2.5
+  assert_eq "the push-back is not typed over the draft" "/rename ladle" "$(cat "$log")"
+  T send-keys -t "$pane" C-u
+  if until_ok 5 title_is "$pane" ladle-2; then ok; else
+    fail "once the draft is cleared, the resolved name is pushed back"
+    printf '        got title: %s; received: %s\n' "$(T display -p -t "$pane" '#{pane_title}')" "$(cat "$log")"
+  fi
 }
 
 t_watch_sanitised_rename_is_pushed_back() {
@@ -1247,6 +1287,7 @@ main() {
   t_watch_rename_in_claude_renames_window
   t_watch_colliding_rename_walks_and_pushes_back
   t_watch_sanitised_rename_is_pushed_back
+  t_watch_push_back_waits_for_an_empty_prompt
   t_watch_prefix_comma_still_pushes
   t_watch_rename_in_claude_does_not_echo
   t_watch_reappended_name_is_not_a_rename
