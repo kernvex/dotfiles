@@ -13,9 +13,18 @@
 #                          a window was deliberately (manually) renamed.
 #                          Resolves the pane's window and delegates to the
 #                          same path as --from-hook.
-#   Both delivery modes verify `#{pane_title}` ends with the resolved name
-#   within TIMEOUT seconds, retry once, and exit 1 (with a display-message)
-#   on failure to confirm.
+#   --from-claude <pane_id> <name>   the other direction: called by
+#                          claude-tmux-watch when a `/rename <name>` typed
+#                          inside Claude shows up in its transcript. Resolves
+#                          <name> under the same collision rule, renames the
+#                          pane's window to the result, and, only when the
+#                          result differs from what was typed (a collision
+#                          walked it to -2, or sanitising changed it), pushes
+#                          `/rename <result>` back so both ends match. Never
+#                          touches the session name.
+#   Every push verifies `#{pane_title}` ends with the resolved name within
+#   TIMEOUT seconds, retries once, and exits 1 (with a display-message) on
+#   failure to confirm.
 #
 # Sanitising follows tmux-session-here exactly: tmux treats `.` and `:` as
 # target-spec separators, so they become underscores; anything else outside
@@ -114,30 +123,24 @@ taken_names() { # <cwd> <own-window-id> — live windows on this cwd + our recor
   ' "$STATE/sessions.log" 2>/dev/null | sort -u
 }
 
-deliver() { # <window-target>
-  local win="$1" pane raw cwd wid final title deadline try
-  # Re-entry guard: our own rename-window below re-fires after-rename-window.
-  if [ "$(tmux show -wv -t "$win" @claude_naming 2>/dev/null)" = "1" ]; then
-    return 0
-  fi
-  pane="$(claude_pane_of "$win")" || return 0   # no claude here: nothing to push
-  raw="$(tmux display -p -t "$win" '#{window_name}')"
-  cwd="$(tmux display -p -t "$pane" '#{pane_current_path}')"
-  wid="$(tmux display -p -t "$win" '#{window_id}')"
-  final="$(taken_names "$cwd" "$wid" | resolve_name "$raw")" || return 0
-  if [ "$final" != "$raw" ]; then
-    tmux set -w -t "$wid" @claude_naming 1
-    tmux rename-window -t "$wid" "$final"
-    # rename-window re-disables automatic-rename itself; drop the guard after
-    # the hook it triggered has had its moment to see it. Target by the
-    # stable window id, not "$win" (a session:window_index string): with
-    # renumber-windows on, a lower-indexed window closing during this 1s gap
-    # shifts every higher index down, so the index captured in "$win" can
-    # point at the wrong window — or none — by the time this fires, leaving
-    # @claude_naming stuck at 1 on the real window forever (nothing else
-    # ever clears it, silently disabling future name pushes for it).
-    { sleep 1; tmux set -wu -t "$wid" @claude_naming 2>/dev/null; } &
-  fi
+rename_window() { # <window-id> <name> — a rename that does not echo back
+  # Our own rename-window re-fires after-rename-window, which would push the
+  # name straight back into Claude: set the re-entry guard first.
+  tmux set -w -t "$1" @claude_naming 1
+  tmux rename-window -t "$1" "$2"
+  # rename-window re-disables automatic-rename itself; drop the guard after
+  # the hook it triggered has had its moment to see it. Target by the
+  # stable window id, not a session:window_index string: with
+  # renumber-windows on, a lower-indexed window closing during this 1s gap
+  # shifts every higher index down, so a captured index can point at the
+  # wrong window — or none — by the time this fires, leaving @claude_naming
+  # stuck at 1 on the real window forever (nothing else ever clears it,
+  # silently disabling future name pushes for it).
+  { sleep 1; tmux set -wu -t "$1" @claude_naming 2>/dev/null; } &
+}
+
+push_rename() { # <pane> <name> <where> — type /rename, verify by pane title
+  local pane="$1" final="$2" title deadline try
   for try in 1 2; do
     tmux send-keys -t "$pane" -l "/rename $final"
     tmux send-keys -t "$pane" Enter
@@ -148,8 +151,34 @@ deliver() { # <window-target>
       sleep 0.5
     done
   done
-  tmux display-message "claude-tmux-name: /rename \"$final\" not confirmed in $win"
+  tmux display-message "claude-tmux-name: /rename \"$final\" not confirmed in $3"
   return 1
+}
+
+deliver() { # <window-target>
+  local win="$1" pane raw cwd wid final
+  # Re-entry guard: our own rename-window below re-fires after-rename-window.
+  if [ "$(tmux show -wv -t "$win" @claude_naming 2>/dev/null)" = "1" ]; then
+    return 0
+  fi
+  pane="$(claude_pane_of "$win")" || return 0   # no claude here: nothing to push
+  raw="$(tmux display -p -t "$win" '#{window_name}')"
+  cwd="$(tmux display -p -t "$pane" '#{pane_current_path}')"
+  wid="$(tmux display -p -t "$win" '#{window_id}')"
+  final="$(taken_names "$cwd" "$wid" | resolve_name "$raw")" || return 0
+  [ "$final" = "$raw" ] || rename_window "$wid" "$final"
+  push_rename "$pane" "$final" "$win"
+}
+
+adopt() { # <pane> <typed> — Claude's /rename becomes the window's name
+  local pane="$1" typed="$2" cwd wid current final
+  wid="$(tmux display -p -t "$pane" '#{window_id}')" || return 0
+  current="$(tmux display -p -t "$pane" '#{window_name}')"
+  cwd="$(tmux display -p -t "$pane" '#{pane_current_path}')"
+  final="$(taken_names "$cwd" "$wid" | resolve_name "$typed")" || return 0
+  [ "$final" = "$current" ] || rename_window "$wid" "$final"
+  [ "$final" = "$typed" ] && return 0
+  push_rename "$pane" "$final" "$(tmux display -p -t "$pane" '#{session_name}:#{window_index}')"
 }
 
 case "${1:-}" in
@@ -165,8 +194,12 @@ case "${1:-}" in
     [ $# -ge 2 ] || { echo "usage: claude-tmux-name --from-track <pane_id>" >&2; exit 2; }
     deliver "$(tmux display -p -t "$2" '#{session_name}:#{window_index}')"
     ;;
+  --from-claude)
+    [ $# -ge 3 ] || { echo "usage: claude-tmux-name --from-claude <pane_id> <name>" >&2; exit 2; }
+    adopt "$2" "$3"
+    ;;
   *)
-    echo "usage: claude-tmux-name --resolve-name|--from-hook|--from-track <arg>" >&2
+    echo "usage: claude-tmux-name --resolve-name|--from-hook|--from-track|--from-claude <arg>" >&2
     exit 2
     ;;
 esac

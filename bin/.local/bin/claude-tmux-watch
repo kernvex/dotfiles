@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""claude-tmux-watch: Claude's end of the handle and the colour, read back into tmux.
+
+A handle and a conversation colour each have two ends (ADR 0017). tmux pushes
+its end into Claude by typing `/rename` or `/color` (claude-tmux-name). No hook
+fires when they are typed inside Claude, so this reads them back out of the
+conversation's transcript, where Claude appends one JSON line per change:
+
+    {"type":"custom-title","customTitle":"<name>","sessionId":"<uuid>"}
+    {"type":"agent-name","agentName":"<name>","sessionId":"<uuid>"}
+    {"type":"agent-color","agentColor":"<colour>|default","sessionId":"<uuid>"}
+
+Claude re-appends that block after some turns, so the newest line is the value.
+An automatic title is written as `ai-title`, never `custom-title`, so it is
+never mistaken for a rename. Shapes measured on Claude Code 2.1.352.
+
+Modes:
+  --read     pure seam: transcript text on stdin, prints "<handle>\\t<colour>",
+             the newest custom-title and the newest agent-color, each empty
+             when there is none. `default` is printed as is: it means the
+             colour was reset, which is not the same as never set. Exit 0.
+  --ensure   start this tmux server's watcher unless one is running, and
+             return at once. Called from the SessionStart hook
+             (claude-tmux-track); cheap and idempotent, so any other hook may
+             call it too. The server is the one in $TMUX.
+  --run [socket]   the watcher itself, in the foreground (by hand, or as
+             --ensure starts it). Exits at once if this server already has one.
+
+The watcher, one per tmux server:
+  - follows each conversation pane: a pane whose foreground is Claude (the
+    version-number process name, or `claude`, as claude-tmux-name detects it)
+    and that carries @claude_transcript, stamped by the SessionStart hook;
+  - polls about once a second, reading a transcript only when its size or
+    modification time changed, and then only the bytes appended since;
+  - stamps what it read onto the pane (the interface for other readers):
+        @claude_handle   newest custom-title; unset when there is none
+        @claude_colour   newest agent-color as Claude names it (blue, cyan,
+                         red, ...); unset when there is none or it was reset
+                         with `/color default`. Stamps outlive Claude (kill -9
+                         skips every exit hook), so a reader must check that
+                         the pane's foreground is still Claude (ADR 0016).
+  - acts on a CHANGE of value, never on a value merely being there: a new
+    handle goes through claude-tmux-name --from-claude (the collision rule,
+    the window rename, the push-back); a new colour goes to colour_changed().
+    Claude re-appends unchanged values after turns, which therefore do
+    nothing, and a window renamed from tmux is never reverted by a stale line.
+  - takes what a transcript held when its conversation started (new, resumed
+    or cleared: @claude_transcript_base, its size, stamped by the SessionStart
+    hook) as the baseline: stamped, not acted on. At start the tmux end wins,
+    and claude-tmux-track's push of a deliberate window name owns that case.
+    A transcript that does not exist yet reads as empty.
+  - exits when no conversation pane remains, or the server is gone.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+
+TITLE = b'"custom-title"'
+COLOUR = b'"agent-color"'
+
+
+def read_lines(data):
+    """Newest handle and colour in complete transcript lines.
+
+    Returns (handle, colour), each None when the text has no such entry.
+    A line is read only when it parses as JSON and its own top-level type is
+    custom-title or agent-color: a message that quotes such a line is
+    conversation text, not a rename. A truncated line does not parse, so a
+    line Claude is still writing is skipped rather than half read.
+    """
+    handle = colour = None
+    for line in data.split(b"\n"):
+        # Cheap filter first: transcripts run to megabytes of other lines.
+        if TITLE not in line and COLOUR not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("type")
+        if kind == "custom-title" and isinstance(entry.get("customTitle"), str):
+            handle = entry["customTitle"]
+        elif kind == "agent-color" and isinstance(entry.get("agentColor"), str):
+            colour = entry["agentColor"]
+    return handle, colour
+
+
+POLL_SECONDS = 1.0
+# Polls with no conversation pane before the watcher exits. More than one, so
+# a pane caught between its Claude starting and its hook stamping it does not
+# end the watcher that hook is about to rely on.
+IDLE_POLLS = 2
+SEP = "\x1f"
+HOME = os.path.expanduser("~")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
+                     "claude-tmux")
+HOOK_ERR = os.path.join(HOME, ".local", "state", "claude-tmux", "hook.err")
+NAMER = os.path.join(HOME, ".local", "bin", "claude-tmux-name")
+
+
+def is_claude(command):
+    """The detector claude-tmux-name uses: the native binary is named after its version."""
+    return command == "claude" or command[:1].isdigit()
+
+
+def colour_changed(pane, old, new):
+    """Seam: Claude's end of the conversation colour changed.
+
+    `old` and `new` are raw agent-color values: None when the transcript never
+    had one, "default" after `/color default`, else Claude's colour name. The
+    pane's @claude_colour stamp is already updated when this is called.
+    Called on changes only, never for the baseline reading. Nothing is acted
+    on here yet: the group read-back (a hand colour becomes the group's, a
+    refused one is put back) belongs here.
+    """
+
+
+class Watcher:
+    def __init__(self, sock):
+        self.sock = sock
+        self.panes = {}      # pane id -> Followed
+        self.children = []   # running claude-tmux-name processes
+
+    def tmux(self, *args):
+        return subprocess.run(["tmux", "-S", self.sock] + list(args),
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
+
+    def conversations(self):
+        """{pane id: (transcript path, baseline size)} of conversation panes.
+
+        None if the server is gone. The size is None when it was not stamped.
+        """
+        fmt = SEP.join(["#{pane_id}", "#{pane_current_command}",
+                        "#{@claude_transcript}", "#{@claude_transcript_base}"])
+        out = self.tmux("list-panes", "-a", "-F", fmt)
+        if out.returncode != 0:
+            return None
+        found = {}
+        for row in out.stdout.splitlines():
+            fields = row.split(SEP)
+            if len(fields) == 4 and fields[2] and is_claude(fields[1]):
+                base = int(fields[3]) if fields[3].isdigit() else None
+                found[fields[0]] = (fields[2], base)
+        return found
+
+    def stamp(self, pane, option, value):
+        if value:
+            self.tmux("set", "-p", "-t", pane, option, value)
+        else:
+            self.tmux("set", "-pu", "-t", pane, option)
+
+    def stamp_colour(self, pane, colour):
+        self.stamp(pane, "@claude_colour", "" if colour in (None, "default") else colour)
+
+    def poll(self, conversations):
+        for pane in list(self.panes):
+            if pane not in conversations:
+                del self.panes[pane]
+        for pane, (path, base) in conversations.items():
+            followed = self.panes.get(pane)
+            if followed is None or followed.path != path:
+                followed = self.panes[pane] = Followed(path, base)
+                self.stamp(pane, "@claude_handle", followed.handle)
+                self.stamp_colour(pane, followed.colour)
+            handle, colour = followed.changes()
+            if handle is not None and handle != followed.handle:
+                followed.handle = handle
+                self.stamp(pane, "@claude_handle", handle)
+                self.adopt(pane, handle)
+            if colour is not None and colour != followed.colour:
+                old, followed.colour = followed.colour, colour
+                self.stamp_colour(pane, colour)
+                colour_changed(pane, old, colour)
+        self.children = [c for c in self.children if c.poll() is None]
+
+    def adopt(self, pane, handle):
+        """A /rename typed in Claude: the window follows, under the collision rule."""
+        if not os.access(NAMER, os.X_OK):
+            return
+        env = dict(os.environ, TMUX=self.sock + ",0,0")
+        env.pop("TMUX_PANE", None)
+        self.children.append(subprocess.Popen(
+            [NAMER, "--from-claude", pane, handle], env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL))
+
+
+class Followed:
+    """One transcript, read incrementally: size and mtime gate every read.
+
+    The baseline is what the transcript held when its conversation started:
+    the first `base` bytes, the size the SessionStart hook stamped. It is
+    read once, stamped, and never acted on (a resumed conversation's old
+    name is not a rename). Everything after it is a change, even if written
+    before the watcher first looks: a /rename typed in the first second
+    still counts. Without a stamped size the whole file at first sight is
+    the baseline.
+    """
+
+    def __init__(self, path, base):
+        self.path = path
+        self.offset = 0
+        self.seen = None
+        self.handle = self.colour = None
+        data = self._read(base)
+        if data is not None:
+            self.handle, self.colour = read_lines(data)
+
+    def _read(self, limit=None):
+        """Complete lines from the offset (to `limit` bytes into the file), advancing it."""
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.offset)
+                data = f.read() if limit is None else f.read(max(limit - self.offset, 0))
+        except OSError:
+            return None             # not written yet: Claude writes it lazily
+        # Only complete lines: a line still being written is read next time.
+        end = data.rfind(b"\n") + 1
+        self.offset += end
+        return data[:end]
+
+    def changes(self):
+        """Newest (handle, colour) in lines new since the last call; None when absent."""
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None, None
+        if (st.st_size, st.st_mtime_ns) == self.seen:
+            return None, None
+        self.seen = (st.st_size, st.st_mtime_ns)
+        if st.st_size < self.offset:
+            self.offset = 0         # rewritten in place: start over
+        data = self._read()
+        return read_lines(data) if data else (None, None)
+
+
+def server_socket():
+    return os.environ.get("TMUX", "").split(",")[0]
+
+
+def claim(sock):
+    """The one-watcher-per-server claim: an flock the kernel drops when we die."""
+    os.makedirs(STATE, exist_ok=True)
+    name = "watch-%s.lock" % hashlib.sha1(sock.encode()).hexdigest()[:16]
+    handle = open(os.path.join(STATE, name), "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def run(sock):
+    if not sock:
+        sys.stderr.write("claude-tmux-watch: no tmux server ($TMUX unset)\n")
+        return 0
+    held = claim(sock)
+    if held is None:
+        return 0                    # this server already has its watcher
+    watcher = Watcher(sock)
+    idle = 0
+    while True:
+        conversations = watcher.conversations()
+        if conversations is None:
+            return 0                # the server is gone
+        idle = 0 if conversations else idle + 1
+        if idle >= IDLE_POLLS:
+            # Release, then look once more: a hook that tried to start a
+            # watcher while we held the claim gave up, and its pane is only
+            # seen here. Take the claim back for it, unless that hook's
+            # watcher already did.
+            held.close()
+            conversations = watcher.conversations()
+            if not conversations:
+                return 0
+            held = claim(sock)
+            if held is None:
+                return 0
+            idle = 0
+        watcher.poll(conversations)
+        time.sleep(POLL_SECONDS)
+
+
+def ensure():
+    """Start the watcher detached from the caller (a hook Claude waits on)."""
+    sock = server_socket()
+    if not sock:
+        return 0
+    if os.fork():
+        os.wait()
+        return 0
+    os.setsid()                     # out of the hook's session: survives its pane
+    if os.fork():
+        os._exit(0)
+    try:
+        os.makedirs(os.path.dirname(HOOK_ERR), exist_ok=True)
+        err = os.open(HOOK_ERR, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    except OSError:
+        err = os.open(os.devnull, os.O_WRONLY)
+    null = os.open(os.devnull, os.O_RDWR)
+    os.dup2(null, 0)
+    os.dup2(null, 1)
+    os.dup2(err, 2)
+    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), "--run", sock])
+
+
+def main(argv):
+    mode = argv[1] if len(argv) > 1 else ""
+    if mode == "--read":
+        handle, colour = read_lines(sys.stdin.buffer.read())
+        sys.stdout.write("%s\t%s\n" % (handle or "", colour or ""))
+        return 0
+    if mode == "--ensure":
+        return ensure()
+    if mode == "--run":
+        return run(argv[2] if len(argv) > 2 else server_socket())
+    sys.stderr.write("usage: claude-tmux-watch --read | --ensure | --run [socket]\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
