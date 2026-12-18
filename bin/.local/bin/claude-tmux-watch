@@ -19,6 +19,14 @@ Modes:
              the newest custom-title and the newest agent-color, each empty
              when there is none. `default` is printed as is: it means the
              colour was reset, which is not the same as never set. Exit 0.
+  --input    pure seam: a screen on stdin, as `capture-pane -e -p` gives it,
+             prints what is typed on Claude's input line, empty when nothing
+             is (its dim placeholder is not input). Exit 0, or 1 when no
+             input line shows (a dialog in its place, a draft of more than
+             one line, no Claude). The drift probe reads the screen with it.
+  --can-type <pane>   exit 0 if a command may be typed into the pane now
+             (see "typed only when the prompt is known to be empty" below),
+             else 1. The server is the one in $TMUX. For claude-tmux-name.
   --ensure   start this tmux server's watcher unless one is running, and
              return at once. Called from the SessionStart hook
              (claude-tmux-track); cheap and idempotent, so any other hook may
@@ -66,11 +74,16 @@ bar. The watcher is the one place that types it in, as `/color <name>`:
   - typed only when the prompt is known to be empty: the pane's foreground is
     Claude (a version number, as the state reader's guard has it) and its
     conversation state (@claude_state, claude-tmux-state) is *your turn*,
-    which a conversation also is the moment it starts; and the pane is in no
+    which a conversation also is the moment it starts; the pane is in no
     mode, since keys sent to a pane in copy mode are copy-mode commands (an
-    Enter there ends the mode) and never reach Claude. Read in the poll and
-    again just before typing. A conversation that is working, asking, or has
-    no state at all is left alone; it is pushed at its next *your turn*.
+    Enter there ends the mode) and never reach Claude; and the screen shows
+    Claude's input line, empty. *Your turn* alone does not prove that: a
+    draft typed during a turn is still there when it ends, and `/color X`
+    and Enter would send the draft with it as a prompt; a dialog (/model)
+    can stand where the input box was. Read in the poll and again, with the
+    screen, just before typing. A conversation that is working, asking, has
+    no state at all, or holds a draft is left alone and tried at a later
+    poll. Every command this watcher types goes through that one gate.
   - verified from the transcript: the push is done when the newest
     agent-color is the colour typed. Until then it is not typed again for
     $CLAUDE_TMUX_COLOUR_TIMEOUT seconds (10). It is typed at most twice in
@@ -81,6 +94,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -115,6 +129,49 @@ def read_lines(data):
         elif kind == "agent-color" and isinstance(entry.get("agentColor"), str):
             colour = entry["agentColor"]
     return handle, colour
+
+
+# Claude's input line, as `capture-pane -e -p` shows it (measured on 2.1.352):
+# the prompt sign between two horizontal rules (the top one carries the
+# conversation's name once it has one). A selection dialog (/model, /config)
+# takes the input box's place, and the slash-command menu sits under it; both
+# mark an option with the same sign, but never between two rules. A draft of
+# more than one line has no rule under its first line. An empty input line
+# shows a placeholder (`Try "…"`) in dim text, which is not input.
+PROMPT = re.compile(r"^\s*[❯>]\s?(.*?)\s*[│|]?\s*$")
+RULE = re.compile(r"^\s*─{3,}")
+SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+OTHER_ESCAPE = re.compile(r"\x1b(\[[0-9;:?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|.)")
+
+
+def undimmed(line):
+    """The line's text with its escapes and its dim (SGR 2) text taken out."""
+    out, dim, at = [], False, 0
+    for m in SGR.finditer(line):
+        out.append("" if dim else OTHER_ESCAPE.sub("", line[at:m.start()]))
+        for code in (m.group(1) or "0").replace(":", ";").split(";"):
+            if code in ("", "0", "22"):
+                dim = False
+            elif code == "2":
+                dim = True
+        at = m.end()
+    out.append("" if dim else OTHER_ESCAPE.sub("", line[at:]))
+    return "".join(out)
+
+
+def input_line(screen):
+    """What is typed on Claude's input line, or None when no input line shows.
+
+    `screen` is capture-pane -e -p output. "" is an input line known to be
+    empty: the only state in which anything may be typed into Claude.
+    """
+    found = None
+    lines = [undimmed(line) for line in screen.splitlines()]
+    for above, line, below in zip(lines, lines[1:], lines[2:]):
+        m = PROMPT.match(line)
+        if m and RULE.match(above) and RULE.match(below):
+            found = m.group(1)
+    return found
 
 
 POLL_SECONDS = 1.0
@@ -160,6 +217,27 @@ def colour_changed(pane, old, new):
     on here yet: the group read-back (a hand colour becomes the group's, a
     refused one is put back) belongs here.
     """
+
+
+def can_type(tmux, pane):
+    """Whether a command may be typed into the pane now: its prompt is empty.
+
+    *Your turn* alone does not prove it: a draft typed during a turn is still
+    in the input box when the turn ends, and a slash-command menu or a dialog
+    can be open; a command typed then is sent with the draft as a prompt, or
+    lands in the dialog. So the pane must be at *your turn* (a version number
+    in the foreground, ADR 0016), in no mode (keys sent to copy mode are
+    copy-mode commands), and its screen must show Claude's input line, empty.
+    Read fresh, just before typing: the poll's reading is up to a second old.
+    """
+    now = tmux("display", "-p", "-t", pane, SEP.join(
+        ["#{pane_current_command}", "#{@claude_state}", "#{pane_in_mode}"]))
+    fields = now.stdout.rstrip("\n").split(SEP)
+    if now.returncode != 0 or len(fields) != 3 or not is_claude_strict(fields[0]) \
+            or fields[1] != YOUR_TURN or fields[2] == "1":
+        return False
+    screen = tmux("capture-pane", "-e", "-p", "-t", pane)
+    return screen.returncode == 0 and input_line(screen.stdout) == ""
 
 
 class Watcher:
@@ -254,13 +332,8 @@ class Watcher:
                 self.tmux("display-message", "-t", pane,
                           "claude-tmux: /color %s not confirmed in %s" % (want, info.session))
             return
-        # The poll's reading is up to a second old: look again just before typing.
-        now_ = self.tmux("display", "-p", "-t", pane, SEP.join(
-            ["#{pane_current_command}", "#{@claude_state}", "#{pane_in_mode}"]))
-        fields = now_.stdout.rstrip("\n").split(SEP)
-        if now_.returncode != 0 or len(fields) != 3 or not is_claude_strict(fields[0]) \
-                or fields[1] != YOUR_TURN or fields[2] == "1":
-            return
+        if not can_type(self.tmux, pane):
+            return                  # tried again at the next poll
         self.tmux("send-keys", "-t", pane, "-l", "/color " + want)
         self.tmux("send-keys", "-t", pane, "Enter")
         push.tries += 1
@@ -494,11 +567,25 @@ def main(argv):
         handle, colour = read_lines(sys.stdin.buffer.read())
         sys.stdout.write("%s\t%s\n" % (handle or "", colour or ""))
         return 0
+    if mode == "--input":
+        typed = input_line(sys.stdin.buffer.read().decode("utf-8", "replace"))
+        sys.stdout.write("" if typed is None else typed + "\n")
+        return 0 if typed is not None else 1
+    if mode == "--can-type" and len(argv) > 2:
+        sock = server_socket()
+        if not sock:
+            return 1
+
+        def tmux(*args):
+            return subprocess.run(["tmux", "-S", sock] + list(args), stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True)
+        return 0 if can_type(tmux, argv[2]) else 1
     if mode == "--ensure":
         return ensure()
     if mode == "--run":
         return run(argv[2] if len(argv) > 2 else server_socket())
-    sys.stderr.write("usage: claude-tmux-watch --read | --ensure | --run [socket]\n")
+    sys.stderr.write("usage: claude-tmux-watch --read | --input | --can-type <pane>"
+                     " | --ensure | --run [socket]\n")
     return 2
 
 

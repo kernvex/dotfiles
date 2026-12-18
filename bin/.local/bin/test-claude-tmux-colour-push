@@ -11,7 +11,11 @@
 # each change of turn: SessionStart (claude-tmux-track and claude-tmux-state),
 # UserPromptSubmit on `work`, PermissionRequest on `ask`, Stop on `done`. It
 # applies `/color C` as Claude 2.1.352 was measured to, an agent-color line in
-# its transcript, but only at its turn. And it RECORDS EVERY LINE IT RECEIVES
+# its transcript, but only at its turn. It DRAWS CLAUDE'S INPUT BOX as 2.1.352
+# does (a prompt sign between two rules, a dim placeholder at the start) and
+# parks the cursor on it, so text typed and not sent stands on its input line
+# as a draft does; `dialog` puts a selection dialog in the box's place, as
+# /model does, until `close`. And it RECORDS EVERY LINE IT RECEIVES
 # with what it was doing when it came, so "nothing is ever typed into a
 # conversation that is not at its turn" is read straight off that record.
 #
@@ -60,6 +64,39 @@ check() { # <test name> <want> <got>
   if [ "$2" = "$3" ]; then ok; else bad "$1" "want: [$2]  got: [$3]"; fi; }
 
 # ==========================================================================
+# The input line, read off the screen (claude-tmux-watch --input): screens
+# with their SGR codes, as `capture-pane -e -p` gives them, cut down from
+# Claude Code 2.1.352. Nothing is typed into a conversation unless this reads
+# an input line, and reads it empty.
+# ==========================================================================
+RULE=$'\e[38;5;244m────────────────────────────────────────'
+FOOT=$'  \e[38;5;220m⏵⏵ auto mode on\e[39m \e[38;5;248m(shift+tab to cycle)\e[39m'
+NBSP=$'\xc2\xa0'
+screen_of() { # <the input line, after the prompt sign> -- a screen holding it
+  printf '%s\n' ' ▐▛███▛█   Claude Code' '' "$RULE" $'\e[39m❯'"$NBSP$1" "$RULE" "$FOOT"; }
+input_of() { # <screen on stdin> -- "<exit>:<typed text>"
+  local out rc; out="$("$HERE/claude-tmux-watch" --input)"; rc=$?; printf '%s:%s' "$rc" "$out"; }
+check "an empty input line reads empty" "0:" "$(screen_of "" | input_of)"
+check "so does one showing Claude's dim placeholder" "0:" \
+  "$(screen_of $'\e[2mTry "how do I log an error?"\e[0m' | input_of)"
+check "a draft reads as what is typed" "0:hello there" "$(screen_of "hello there" | input_of)"
+check "a command half typed reads as it" "0:/color cyan" \
+  "$(screen_of $'\e[38;5;153m/color \e[39mcyan' | input_of)"
+check "a draft typed over the placeholder is not empty" "0:hel" \
+  "$(screen_of $'hel\e[2mlo log an error?"\e[0m' | input_of)"
+{ printf '%s\n' "$RULE" $'\e[39m❯'"$NBSP"'/' "$RULE"
+  printf '%s\n' $'\e[39m  \e[38;5;153m❯ /code-review \e[39m   Review the current diff' \
+    $'    \e[38;5;248m/doctor\e[39m   Health-check your setup'; } > "$WORK/menu.screen"
+check "an open slash-command menu: the line holds the slash" "0:/" "$(input_of < "$WORK/menu.screen")"
+{ printf '%s\n' $'\e[38;5;248m\e[48;5;236m❯ \e[38;5;231m/model\e[39m' "$RULE" \
+    $'  \e[1mSelect model\e[0m' $'  \e[38;5;153m❯ \e[38;5;248m1.  \e[38;5;114mDefault (recommended)\e[39m' \
+    $'    \e[38;5;248m2.  \e[39mSonnet' $'  \e[38;5;248m↑/↓ to navigate · esc to cancel\e[39m'; } > "$WORK/dialog.screen"
+check "a dialog in place of the input box: no input line" "1:" "$(input_of < "$WORK/dialog.screen")"
+{ printf '%s\n' "$RULE" $'\e[39m❯'"$NBSP"'first line' '  second line' "$RULE"; } > "$WORK/two.screen"
+check "a draft of two lines: no input line it can vouch for" "1:" "$(input_of < "$WORK/two.screen")"
+check "a shell: no input line" "1:" "$(printf '$ ls\nfoo  bar\n$ \n' | input_of)"
+
+# ==========================================================================
 # The world
 # ==========================================================================
 export HOME="$WORK/home" XDG_STATE_HOME="$WORK/home/.local/state"
@@ -91,6 +128,23 @@ cat > "$WORK/bin/mock.c" <<'EOF'
 #include <stdlib.h>
 #include <string.h>
 static char state[32] = "your-turn", colour[64] = "";
+static int dialog = 0;
+#define RULE "\033[38;5;244m────────────────────────────────────────\033[39m"
+/* Claude's screen: its input box, or a dialog in the box's place. The cursor
+   is parked after the prompt sign, so whatever is typed and not yet sent is
+   echoed there, over the placeholder, as a draft is. */
+static void draw(const char *placeholder) {
+  printf("\033[H\033[2J");
+  if (dialog) {
+    printf("\033[38;5;248m\033[48;5;236m❯ /model\033[0m\n" RULE "\n  Select model\n"
+           "  \033[38;5;153m❯ \033[38;5;248m1.  Default (recommended)\033[39m\n    2.  Other\n");
+  } else {
+    printf(RULE "\n\033[39m❯\302\240");
+    if (placeholder) printf("\033[2m%s\033[0m", placeholder);
+    printf("\n" RULE "\n\033[2;3H");
+  }
+  fflush(stdout);
+}
 static void record(const char *a, const char *b) {
   FILE *f = fopen(getenv("MOCK_LOG"), "a");
   if (f) { fprintf(f, "%s\t%s\n", a, b); fclose(f); }
@@ -112,11 +166,16 @@ static void fire(const char *event, const char *more) {
 int main(void) {
   char line[4096];
   int deaf = getenv("MOCK_DEAF") != NULL;
+  draw("Try \"how do I log an error?\"");
   fire("SessionStart", ",\"source\":\"startup\"");
   while (fgets(line, sizeof line, stdin)) {
     line[strcspn(line, "\n")] = '\0';
     record(state, line);
-    if (strncmp(line, "/color ", 7) == 0) {
+    if (dialog) {
+      if (strcmp(line, "close") == 0) dialog = 0;
+    } else if (strcmp(line, "dialog") == 0) {
+      dialog = 1;
+    } else if (strncmp(line, "/color ", 7) == 0) {
       if (!deaf && strcmp(state, "your-turn") == 0) {
         snprintf(colour, sizeof colour, "%s", line + 7);
         append_colour();
@@ -130,10 +189,12 @@ int main(void) {
     } else if (strcmp(line, "done") == 0) {
       strcpy(state, "your-turn");
       if (*colour) append_colour();
+      draw(NULL);
       fire("Stop", "");
     } else if (strcmp(line, "quit") == 0) {
       return 0;
     }
+    draw(NULL);
   }
   return 0;
 }
@@ -299,6 +360,30 @@ check "and its conversation is sent nothing" "" "$(pushes "$A_LOG" | grep cyan)"
 T send-keys -t "$A" -X cancel
 if until_ok 3 pushed "$A_LOG" cyan; then ok
 else bad "once the mode is left, the colour is pushed" "received: [$(cat "$A_LOG")]"; fi
+
+# ==========================================================================
+# *Your turn* does not prove the prompt empty: a draft typed during a turn is
+# still in the input box, and a dialog can stand in its place. Typing then
+# would send the draft with the command as a prompt. Nothing is typed until
+# the input line shows, empty; then the push lands.
+# ==========================================================================
+G_TR="$(tr_of 7)"
+T send-keys -t "$G" -l "half a thought"
+S groups colour ops green >/dev/null
+sleep 2.5
+check "a conversation with a draft in its input box is typed nothing" "" \
+  "$(grep -v $'^hook\t' "$G_LOG")"
+if wears cyan "$G_TR"; then ok; else bad "and keeps its colour" "transcript: [$(cat "$G_TR")]"; fi
+T send-keys -t "$G" C-u
+if until_ok 4 pushed "$G_LOG" green; then ok
+else bad "once the draft is cleared, the colour is pushed" "received: [$(cat "$G_LOG")]"; fi
+in_claude "$G" dialog
+S groups colour ops pink >/dev/null
+sleep 2.5
+check "nor is one with a dialog open in place of its input box" "" "$(pushes "$G_LOG" | grep pink)"
+in_claude "$G" close
+if until_ok 4 pushed "$G_LOG" pink; then ok
+else bad "once the dialog is closed, the colour is pushed" "received: [$(cat "$G_LOG")]"; fi
 
 never_off_turn "nothing is ever typed into a conversation that is not at its turn" \
   "$A_LOG" "$B_LOG" "$C_LOG" "$D_LOG" "$E_LOG" "$F_LOG" "$G_LOG" "$H_LOG"
