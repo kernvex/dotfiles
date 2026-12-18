@@ -73,8 +73,17 @@ TMP="$WORK/tmp"
 GROUPS_FILE="$XDG_STATE_HOME/tmux-sessionizer/groups"
 FIX="$WORK/fix"
 mkdir -p "$HOME/.local/bin" "$TMP" "$(dirname "$GROUPS_FILE")" \
-  "$FIX/a" "$FIX/b" "$FIX/c" "$FIX/d" "$FIX/e" "$FIX/g" "$FIX/host" "$FIX/dirs/zinc"
+  "$FIX/a" "$FIX/b" "$FIX/c" "$FIX/d" "$FIX/e" "$FIX/host" "$FIX/dirs/zinc" "$WORK/bin"
 ln -s "$STORE" "$HOME/.local/bin/tmux-sessionizer-store"
+# The real store, slowed down on demand when asked for the marks list, which is
+# what every refresh asks first: while $WORK/slow exists a refresh is always
+# running, so one that outlived the picker would still be there to be found.
+cat > "$WORK/bin/slow-store" <<EOF
+#!/bin/sh
+[ "\$1 \$2" = "marks list" ] && [ -e '$WORK/slow' ] && sleep 2.345
+exec '$STORE' "\$@"
+EOF
+chmod +x "$WORK/bin/slow-store"
 S() { "$STORE" "$@"; }
 tab=$'\t'
 
@@ -103,7 +112,7 @@ in_group() { # <test name> <name> <dir> <group>
 CONF="$WORK/config/tmux-sessionizer/tmux-sessionizer.conf"
 mkdir -p "$(dirname "$CONF")"
 printf 'TS_SEARCH_PATHS=(%q)\n' "$FIX/dirs" > "$CONF"
-printf '%s\n' "TS_STORE_COMMAND='~/.local/bin/tmux-sessionizer-store'" >> "$CONF"
+printf '%s\n' "TS_STORE_COMMAND='$WORK/bin/slow-store'" >> "$CONF"
 start_picker() { # [shell]  -> sets RUN, RC
   RC="$WORK/rc"; rm -f "$RC"
   T switch-client -t '=host'; until_ok 5 on host
@@ -172,15 +181,19 @@ tab_on() { # <query> <row>
 chooser_for() { pane | grep -qF -- "group for $1>"; }
 chooser_opens() { # <test name> <who>
   if until_ok 10 chooser_for "$1"; then ok; else bad "$2" "pane: [$(pane | grep -v '^ *$')]"; fi; }
-# What the picker leaves running once fzf is gone: its refreshes.
+# What the picker leaves running once fzf is gone: its refreshes, and what they
+# wait on. fzf itself is left out: its arguments name the refresh too.
 refreshes() { pgrep -lf -- "$SESSIONIZER --refresh" | grep -v '^[0-9]* fzf ' | grep -c . ; }
-no_refresh() { [ "$(refreshes)" = 0 ]; }
+refreshing() { [ "$(refreshes)" -gt 0 ]; }
+stray()      { pgrep -f 'sleep 2.345' | grep -c . ; }
+no_refresh() { [ "$(refreshes)" = 0 ] && [ "$(stray)" = 0 ]; }
 
 DIRS="$FIX/dirs/zinc"
 # A member whose session is gone, under a header of its group: an inert row and
-# a dead one to Tab on.
+# a dead one to Tab on. Its directory is gone too, so its row says "(missing)",
+# and its name is not its line.
 printf '[old]\nghost\t%s\n' "$FIX/g" > "$GROUPS_FILE"
-ALL="old|old ghost|[TMUX] alpha|[TMUX] beta|[TMUX] gamma|[TMUX] delta|$DIRS"
+ALL="old|old ghost (missing)|[TMUX] alpha|[TMUX] beta|[TMUX] gamma|[TMUX] delta|$DIRS"
 
 # ==========================================================================
 # Three selected sessions join one new group in one action
@@ -191,15 +204,20 @@ for sh in /bin/sh "$(command -v fish || true)"; do
   printf '[old]\nghost\t%s\n' "$FIX/g" > "$GROUPS_FILE"
   if start_picker "$sh"; then ok; else bad "the picker draws$given" "pane: [$(pane)]"; fi
   are_rows "setup: the picker lists the header, the dead member, the sessions, the directory$given" "$ALL"
-  if pane | grep -qF 'ctrl-t  group selected'; then ok
+  if pane | grep -qE 'ctrl-o  edit marks    ctrl-t  group( |$)'; then ok
   else bad "the footer names ctrl-t$given" "pane: [$(pane | grep -v '^ *$')]"; fi
   tab_on alpha "[TMUX] alpha"
   tab_on beta "[TMUX] beta"
   tab_on gamma "[TMUX] gamma"
   selection_is "Tab selects session rows, one by one$given" "[TMUX] alpha|[TMUX] beta|[TMUX] gamma"
   wipe
+  : > "$WORK/slow"
+  until_ok 5 refreshing || bad "setup: a refresh is running while the picker is open$given" "none found"
   T send-keys -t "$RUN" C-t
   chooser_opens "3 sessions" "ctrl-t opens the groups chooser for the three selected$given"
+  if within_ms 500 no_refresh; then ok
+  else bad "no refresh of the picker outlives ctrl-t$given" "refreshes: [$(refreshes)], their waits: [$(stray)]"; fi
+  rm -f "$WORK/slow"
   T send-keys -t "$RUN" -l trio
   sleep 0.5
   T send-keys -t "$RUN" Enter
@@ -210,20 +228,30 @@ for sh in /bin/sh "$(command -v fish || true)"; do
   check "the one not selected is left out$given" "" "$(S groups of delta "$FIX/d" 2>/dev/null)"
   closed_cleanly "the picker closes cleanly after grouping$given"
   check "grouping goes nowhere: the client stays where it was$given" host "$(current)"
-  if within_ms 1000 no_refresh; then ok
-  else bad "no refresh of the picker outlives ctrl-t$given" "refreshes: [$(refreshes)]"; fi
   check "nothing is left in the temp dir$given" "" "$(ls -A "$TMP")"
 done
+
+# ==========================================================================
+# The footer names ctrl-t beside every other key, marks' included
+# ==========================================================================
+MARKS="$XDG_STATE_HOME/tmux-sessionizer/marks"
+printf 'epsilon\t%s\n' "$FIX/e" > "$MARKS"
+start_picker
+if pane | grep -qE 'ctrl-y  yank path    1-9  jump to mark    ctrl-o  edit marks    ctrl-t  group( |$)'; then ok
+else bad "with marks, the footer names ctrl-t after the others, whole" "pane: [$(pane | grep -v '^ *$')]"; fi
+T send-keys -t "$RUN" Escape
+closed_cleanly "setup: Escape closes the picker"
+rm -f "$MARKS"
 
 # ==========================================================================
 # What Tab and ctrl-t do on rows that are not sessions
 # ==========================================================================
 start_picker
 are_rows "setup: three sessions are under trio now" \
-  "old|old ghost|trio|trio [TMUX] alpha|trio [TMUX] beta|trio [TMUX] gamma|[TMUX] delta|$DIRS"
+  "old|old ghost (missing)|trio|trio [TMUX] alpha|trio [TMUX] beta|trio [TMUX] gamma|[TMUX] delta|$DIRS"
 point_at trio
 T send-keys -t "$RUN" Tab
-if until_ok 3 pointing "old ghost" && [ -z "$(selected)" ]; then ok
+if until_ok 3 pointing "old ghost (missing)" && [ -z "$(selected)" ]; then ok
 else bad "Tab on a group's header selects nothing, and moves on" "selected: [$(selected)] on: [$(pointed)]"; fi
 point_at "$DIRS"
 T send-keys -t "$RUN" Tab
@@ -262,10 +290,10 @@ closed_cleanly "the picker closes cleanly after grouping one"
 # ==========================================================================
 start_picker
 are_rows "setup: delta is under solo" \
-  "old|old ghost|trio|trio [TMUX] alpha|trio [TMUX] beta|trio [TMUX] gamma|solo|solo [TMUX] delta|$DIRS"
-tab_on ghost "old ghost"
+  "old|old ghost (missing)|trio|trio [TMUX] alpha|trio [TMUX] beta|trio [TMUX] gamma|solo|solo [TMUX] delta|$DIRS"
+tab_on ghost "old ghost (missing)"
 tab_on delta "solo [TMUX] delta"
-selection_is "Tab selects a gone member as well as a live one" "old ghost|solo [TMUX] delta"
+selection_is "Tab selects a gone member as well as a live one" "old ghost (missing)|solo [TMUX] delta"
 wipe
 T send-keys -t "$RUN" C-t
 chooser_opens "2 sessions" "ctrl-t opens the chooser for a gone member and a live one"
