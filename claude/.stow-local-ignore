@@ -16,6 +16,10 @@
 # stowing it would create a stray ~/work-seat, and what it describes is not this
 # machine's default seat but every OTHER one.
 #
+# Backups (*.bak*) are never linked: stow reads the filesystem, not .gitignore,
+# so a backup left in this folder would be linked into ~/.claude and then moved
+# aside again by every ./install.
+#
 # NOTE: defining this file replaces stow's built-in default ignore list, so the
 # README pattern must be repeated here.
 settings\.json
@@ -23,3 +27,4 @@ README.*
 test-.*\.py
 __pycache__
 work-seat
+.*\.bak.*
