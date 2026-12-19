@@ -317,25 +317,29 @@ quit
 # --------------------------------------------------------------------------
 # The palette, and what is not in it.
 # --------------------------------------------------------------------------
-NAMES="black red green yellow blue magenta cyan white orange"
+# No black: a line painted black reads as the line under the cursor.
+NAMES="red green yellow blue magenta cyan white orange"
 for c in $NAMES; do live "hue-$c" "$FIX/plain"; done
 live Initech "$FIX/study"
+live Inkwell "$FIX/plain"
 start_picker <<RULES
 TS_COLOUR_RULES=(
     $(for c in $NAMES; do printf '"name:hue-%s:%s" ' "$c" "$c"; done)
     "name:Initech:mauve"
+    "name:Inkwell:black"
     "name::red" "path::red" "name:MyAcme" "shape:MyAcme:red" "" "red"
     "path:$FIX/study:orange"
 )
 RULES
 pairs="$(for c in $NAMES; do paint "[TMUX] hue-$c"; done)"
-if [ "$(printf '%s\n' "$pairs" | while read -r p; do dressed "$p" && echo "$p"; done | sort -u | wc -l)" -eq 9 ]; then ok
+if [ "$(printf '%s\n' "$pairs" | while read -r p; do dressed "$p" && echo "$p"; done | sort -u | wc -l)" -eq 8 ]; then ok
 else bad "every colour in the palette is drawn, and no two alike" "pairs: [$(echo $pairs)]"; fi
 is_plain "an unknown colour leaves its line plain" '[TMUX] Initech'
+is_plain "black is not a colour: it would pass for the cursor line" '[TMUX] Inkwell'
 is_plain "a rule that cannot be read is skipped" '[TMUX] MyAcme'
 is_like  "a rule that cannot be read costs the others nothing" '[TMUX] atrium' "$orange"
 
-# All nine again with a query typed, the cursor resting on each of them in turn.
+# All eight again with a query typed, the cursor resting on each of them in turn.
 search hue- atrium
 visited="" spoilt=""
 for step in $NAMES; do
@@ -352,12 +356,13 @@ for step in $NAMES; do
   moved() { [ "$(pointed)" != "$here" ]; }
   until_ok 1 moved
 done
-if [ "$(printf '%s' "$visited" | grep 'hue-' | sort -u | wc -l)" -eq 9 ]; then ok
+if [ "$(printf '%s' "$visited" | grep 'hue-' | sort -u | wc -l)" -eq 8 ]; then ok
 else bad "the cursor rests on every colour in turn" "it was on: [$(echo $visited)]"; fi
 if [ -z "$spoilt" ]; then ok
 else bad "a match stands out on every colour, and costs it nothing" "$spoilt"; fi
 quit
 for c in $NAMES; do T kill-session -t "=hue-$c"; done
+T kill-session -t "=Inkwell"
 
 # --------------------------------------------------------------------------
 # The rule command: more rules in the same format, and never in the way.
