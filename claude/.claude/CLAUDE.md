@@ -50,9 +50,22 @@ its URL instead â€” `gh browse --no-browser`, `gh pr view --json url -q .url` â€
 open that. Login flows (`gh auth login` and the like) run as they are.
 
 Plain `open` keeps everything else: an app named on purpose (`open -a DataGrip`,
-Obsidian, Finder) and a file whose default app is not a browser. A browser you
-drive (Claude in Chrome, Playwright) picks its profile by its own mechanism and
-sits outside this rule.
+Obsidian, Finder) and a file whose default app is not a browser. Playwright
+launches its own browser and sits outside this rule.
+
+Claude in Chrome does not. It drives whichever of my Chrome profiles its
+extension is connected through, and plain Chrome started with no profile stops at
+the profile picker. The navigation then hangs on "New Tab" with no error. So
+before the first Claude in Chrome call, the same folder rule picks the profile:
+
+1. `identity browser resolve --from <dir>` names it (`open|personal|Default|`
+   means the `personal` identity, Chrome profile directory `Default`).
+2. Start that profile with `identity browser open --from <dir> <url>`, never by
+   launching Chrome bare. Chrome is then already on the right profile when the
+   extension connects.
+3. `list_connected_browsers` labels instances "Browser 1", "Browser 2", which
+   does not say which profile each one is. If more than one is connected and the
+   one in use cannot be matched to the resolved profile, ask me. Don't guess.
 
 When `identity` is not on PATH (any other machine), use plain `open`. When it
 refuses, the refusal is the answer: show me its error, which names the fix,
