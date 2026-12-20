@@ -82,14 +82,18 @@ version starts. A pass is recorded in `~/.local/state/claude-tmux/probe-verified
 **You would see:** Claude answering a message that is just a window name, such as
 `Tmux`, with no `/rename` in front.
 
-**What is known:** this happened twice before 2026-12-20. In both cases Claude recorded
-no `/rename` attempt at all, only the bare name. A real Claude given exactly what the
-push types (idle, mid-turn, after a model turn, pushed twice, in a `claude attach` view)
-always recorded a `/rename`. So the likeliest cause is the name being typed with no tmux
-prompt open, but that was never proved.
+**Cause:** Claude Code itself, not the push. Typing `/remote-control <name>` on 2.1.35x
+starts remote control and sends `<name>` on as a message of its own: the prompt history
+records only the name, and Claude's transcript shows remote control starting a second
+later. Two of three cases carry that trace; the third is in a project that had used
+`/remote-control Transcript` before. On 2026-12-14 the same command was still recorded
+whole. A real Claude given exactly what the `prefix ,` push types (idle, mid-turn, after
+a model turn, pushed twice, in a `claude attach` view) always ran it as `/rename`.
 
-**Do:** look in `~/.local/state/claude-tmux/push.log`. Every push since 2026-12-20 is one
-line there: time, how it started (`hook` for `prefix ,`, `track` at session start,
+**Do:** start remote control with a bare `/remote-control`, and name the conversation with
+`/rename` or `prefix ,`. If a bare message turns up anyway, look in
+`~/.local/state/claude-tmux/push.log`. Every push since 2026-12-20 is one line
+there: time, how it started (`hook` for `prefix ,`, `track` at session start,
 `claude` for a push-back), pane, window, name and outcome. A bare message at a time with
 no push line did not come from the push.
 
