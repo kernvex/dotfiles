@@ -75,6 +75,27 @@ version starts. A pass is recorded in `~/.local/state/claude-tmux/probe-verified
 - It leaves its typed commands in Claude's prompt history and one entry for its own
   folder in `~/.claude.json`. Both are harmless.
 
+## Not the sessionizer: scrollback cut off in one Claude pane
+
+**You would see:** scrolling up in tmux copy mode in a Claude pane stops partway through a
+reply, and higher up comes an older fragment of the same reply, with its start missing.
+The Claude app shows the whole reply.
+
+**Why:** the pane is running `claude attach <id>`, not `claude`. Picking a conversation
+that runs in the background from `claude --resume` turns the pane into an attached view
+("Opening the background session …"), which takes over the whole pane the way vim does.
+It keeps the conversation to itself and shows tmux only the rows on screen, so nothing it
+scrolls ever reaches tmux's history. Above those rows, copy mode shows whatever the pane
+held before the attach. Seen on Claude Code 2.1.353 on 2026-12-19. The tmux history,
+copy-mode and mouse settings had not changed.
+
+**Check:** `tmux display -p -t <pane> '#{alternate_on}'` prints `1`, and
+`ps -o command= -p <claude pid>` shows `claude attach`.
+
+**Do:** read the reply with Claude's own transcript view (Ctrl+O), not tmux copy mode.
+For normal scrollback, start the pane's conversations with plain `claude` or
+`claude --continue`, not by attaching to a background session.
+
 ## Tests that run fish
 
 Some sessionizer tests run fish with a scratch `HOME`. On 2026-12-18 one of them left a
