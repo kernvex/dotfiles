@@ -313,3 +313,41 @@ details, no decisions (those live in `docs/adr/`).
   three-item cadence, bulleted structure where a paragraph belongs. A property of
   form, not of correctness — a paragraph can be accurate, well-argued, and still
   riddled with them.
+
+## Meeting terms
+
+- **Meeting mode** — the declared state of being in one recorded meeting: one space,
+  one meeting folder, the meeting alone on the recorded display, notifications
+  silenced. Entered and left by the same key. *Avoid:* "recording mode", which says
+  nothing about where the recording goes.
+
+- **Space** — what a meeting belongs to, and the top folder its meeting folder sits in:
+  one of the spaces the space list names, or **Interviews**. Fixed when meeting mode
+  starts and never inferred from the recording afterwards. A space's name is already a
+  folder name, and is never rewritten into one.
+
+- **Interviews** — the one space that is always offered, whatever the space list says:
+  meetings with a company that is not one of the listed spaces. It asks for the company
+  as well. *Avoid:* "Interview" for the space, which is one meeting in it.
+
+- **Space list** — the spaces this machine records into besides Interviews, asked for
+  each time meeting mode starts, so a new space appears without editing anything here.
+
+- **Meeting folder** — the folder one meeting's recordings land in, and everything made
+  from them, under the recordings root. Its place and its session file are a contract
+  other tools read, owned outside this repo.
+
+- **Recordings root** — the shared folder meeting folders are made in.
+
+- **Recorded display** — the display the capture card feeds, and so the one in the
+  video. *Avoid:* main display, primary display: macOS's "main" is the display with the
+  menu bar.
+
+- **Extended display** — every other display. Where everything that is not the
+  meeting goes while meeting mode is on.
+
+- **Meeting window** — the window showing the meeting itself, as opposed to the
+  meeting app's main window. The one window allowed on the recorded display.
+
+- **Recording Focus** — the Focus meeting mode turns on: every notification silenced
+  except the transcription app's.

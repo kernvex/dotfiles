@@ -40,7 +40,7 @@ Requires `stow` (`brew install stow`). The wider machine bootstrap — Homebrew,
 | `claude` | `~/.claude/statusline-pace.py`, `CLAUDE.md`, `templates/` (symlinks); `settings.json` is **copied** by `install`, not stowed — see `claude/README.md` |
 | `obsidian` | **copied** by `install` into each vault's `.obsidian/` (one subdir per vault: `habits/`, `lingo/` — config + pinned plugins), not stowed — see `obsidian/README.md`. Pairs with the `obsidian-habit-tracker` / `obsidian-lingo` esetup submodules. |
 | `ssh` | `~/.ssh/config` (personal github.com default; **no** private keys — company keys route per-folder via git `includeIf`) |
-| `hammerspoon` | `~/.hammerspoon` (the window-slot engine `Hyper+<digit>` calls into — see ADR 0009). The slot table itself is `~/.hammerspoon/slot-table.lua`, machine-local and **never committed**: it names real accounts. `slot-table.example.lua` documents the format; you write the real one by pinning, not by hand. |
+| `hammerspoon` | `~/.hammerspoon` (the window-slot engine `Hyper+<digit>` calls into — see ADR 0009). The slot table itself is `~/.hammerspoon/slot-table.lua`, machine-local and **never committed**: it names real accounts. `slot-table.example.lua` documents the format; you write the real one by pinning, not by hand. Also **meeting mode** (see below). |
 
 **Submodules**
 
@@ -114,6 +114,38 @@ Consequences to remember:
   `brew upgrade tmux && brew link tmux && rm ~/.local/bin/tmux`.
 - A fresh machine following `./install` gets no tmux from this repo; build it
   as above or verify the Homebrew bottle links jemalloc before trusting it.
+
+## Meeting mode
+
+One key into a recorded meeting, and the same key out (`hammerspoon/.hammerspoon/meeting/`).
+Entering asks which **space** the meeting belongs to (each one the space list command prints,
+then Interviews, which also asks for the company) and the meeting's name, suggested from the
+Teams meeting window. It then:
+
+1. makes the **meeting folder** under the recordings root and writes its `session.json`;
+2. puts the Teams meeting window alone on the **recorded display**, filling it, moves every
+   other window to the extended display, and sends back any window that lands there later;
+3. turns on the **Recording Focus**, which silences every notification but the
+   transcription app's.
+
+Pressing it again turns the Focus off, puts the windows back, and writes `stopped_at` into
+`session.json`. Starting the recorders is not built yet; `meeting/recorders.lua` is where they
+plug in.
+
+| Piece | Where |
+|---|---|
+| The key | `hammerspoon://meeting` (what a Karabiner Hyper key fires), or the `hotkey` the private config names |
+| Every decision | `meeting/plan.lua`, tested by `lua test-meeting.lua` (run on Lua 5.4). With `TRANSCRIPT_DIR` and `TRANSCRIPT_PYTHON` set, the test also hands what it writes to the meeting folder contract's own validator; without them that part is skipped, and says so |
+| The private config | `~/.config/meeting-mode/config.lua`, never committed: the recordings share, the space list command, the recorded display's name, the Focus shortcuts. `meeting-mode.example.lua` documents it with placeholders |
+| The space list command | Any command that prints one space name per line and exits 0; the config names it. A small script around whatever already knows the machine's spaces is enough |
+| The meeting folder | `<space>/<YYYY-MM-DD>_<HHMM>_<meeting-name>`, or `interviews/<company>/...`, under the recordings root, with its `session.json` |
+| The Recording Focus | A macOS Focus made by hand, turned on and off by two Shortcuts the config names (checklist, "Once, before the first run"). The recorded display is the capture card's, which macOS names after the card, not the monitor |
+| Whether it is on | `~/.local/state/meeting-mode/active.json` exists exactly while meeting mode is on. `hs -c "print(meeting.status())"` says so too |
+| What is checked by hand | [`docs/notes/meeting-mode-checklist.md`](docs/notes/meeting-mode-checklist.md): the windows, the Focus and the displays |
+
+A listed space whose name is not lower case, digits and single hyphens is not offered, and
+meeting mode says why: it is never renamed into a folder name. Rationale in
+[`docs/adr/0018-meeting-mode-writes-the-meeting-folder.md`](docs/adr/0018-meeting-mode-writes-the-meeting-folder.md).
 
 ## Teaching workspaces (`teach`)
 
