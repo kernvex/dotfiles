@@ -15,43 +15,7 @@ Run:  lua test-resolve.lua          (exit 0 = every case passed)
 package.path = (arg[0]:match("(.*/)") or "./") .. "?.lua;" .. package.path
 local resolve = require("slots.resolve")
 
--- ---------------------------------------------------------------------------
--- harness
-
-local failures = {}
-local passed = 0
-
-local function render(v, seen)
-  if type(v) ~= "table" then return tostring(v) end
-  seen = seen or {}
-  if seen[v] then return "<cycle>" end
-  seen[v] = true
-  local keys = {}
-  for k in pairs(v) do keys[#keys + 1] = tostring(k) end
-  table.sort(keys)
-  local parts = {}
-  for _, k in ipairs(keys) do
-    parts[#parts + 1] = k .. "=" .. render(v[k] ~= nil and v[k] or v[tonumber(k)], seen)
-  end
-  return "{" .. table.concat(parts, ", ") .. "}"
-end
-
-local function same(a, b)
-  if type(a) ~= type(b) then return false end
-  if type(a) ~= "table" then return a == b end
-  for k, v in pairs(a) do if not same(v, b[k]) then return false end end
-  for k in pairs(b) do if a[k] == nil then return false end end
-  return true
-end
-
-local function check(name, actual, expected)
-  if same(actual, expected) then
-    passed = passed + 1
-  else
-    failures[#failures + 1] = string.format(
-      "%s\n     expected: %s\n     actual:   %s", name, render(expected), render(actual))
-  end
-end
+local check = require("testing").check
 
 -- ---------------------------------------------------------------------------
 -- cases
@@ -691,9 +655,4 @@ check("a consistent world rescues nothing",
 
 -- ---------------------------------------------------------------------------
 
-if #failures > 0 then
-  io.stderr:write(string.format("\n%d passed, %d FAILED\n\n", passed, #failures))
-  for _, f in ipairs(failures) do io.stderr:write("  ✗ " .. f .. "\n\n") end
-  os.exit(1)
-end
-print(string.format("%d passed", passed))
+require("testing").finish()
