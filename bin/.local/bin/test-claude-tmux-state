@@ -150,9 +150,12 @@ window_mark() { # <session> <window name>
   preview "$1" | perl -CSD -ne 'BEGIN { $w = shift } print "$1\n" and exit if /^(\S*(?: \d+)?)\s+\d+  \Q$w\E$/' "$2"
 }
 # What a pane's line carries, under a split window: the glyph, or nothing.
+# A pane line is told from a window line by its tree glyph (├ or └), never by
+# spacing: with a count beside its mark, "◐ 2     └ 2  claude" also reads as
+# a mark, an index and two spaces, and was taken for the next window's line.
 pane_mark() { # <session> <window name> <pane index>
   preview "$1" | perl -CSD -ne 'BEGIN { ($w, $p) = @ARGV; @ARGV = () }
-    $in = /\d+  \Q$w\E$/ ? 1 : /^\S*(?: \d+)?\s+\d+  / ? 0 : $in;
+    $in = /[\x{251C}\x{2514}] \d+  / ? $in : /\d+  \Q$w\E$/ ? 1 : /\d+  \S/ ? 0 : $in;
     print "$1\n" and exit if $in && /^(\S*(?: \d+)?)\s+[\x{251C}\x{2514}] \Q$p\E  /' "$2" "$3"
 }
 shows() { # <description> <want> <got>
