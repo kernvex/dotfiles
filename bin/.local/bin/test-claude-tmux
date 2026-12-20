@@ -469,21 +469,37 @@ mock_window() { # <win-name> <mock-log> [shell prefix] — window running the mo
 }
 input_is_empty() { [ "$(input_of "$1")" = "" ] && input_of "$1" >/dev/null; }
 
+# A tmux message needs a client to be shown to, and only a shown message is
+# logged: a control-mode client stands in for the person looking at the bar.
+with_client() { # starts a client on main; client_gone ends it
+  (sleep 60 | T -C attach -t main >/dev/null 2>&1 &)
+  until_ok 3 client_up
+}
+client_up() { [ -n "$(T list-clients -F '#{client_name}' 2>/dev/null)" ]; }
+client_gone() { T detach-client -a 2>/dev/null; T list-clients -F '#{client_name}' | xargs -n1 T detach-client -t 2>/dev/null; }
+said() { T show-messages | grep -F -- "$1" | tail -1; }
+outcome_of_last_push() { push_log | tail -1 | awk -F'\t' '{print $2, $5, $6}'; }
+
 t_name_hook_does_not_type_over_a_draft() {
   local pane code log="$SCRATCH/mock-draft.log"
   : > "$log"
   pane="$(mock_window draftwin "$log")"
   T send-keys -t "$pane" -l "half a thought"; sleep 0.3
   T rename-window -t "$pane" draftjob
+  with_client
   CLAUDE_TMUX_NAME_TIMEOUT=2 SUT_PANE="$pane" \
     sut claude-tmux-name --from-hook "main:draftjob"; code=$?
   assert_exit "with a draft in Claude's input line, the push is held (exit 3)" 3 "$code"
   sleep 0.5
   assert_eq "Claude receives nothing: the draft is not sent" "" "$(cat "$log")"
   assert_eq "the draft is left exactly as it was" "half a thought" "$(input_of "$pane")"
-  assert_eq "push.log says the push was held and why" \
-    "hook draftjob held: input line not empty" \
-    "$(push_log | tail -1 | awk -F'\t' '{print $2, $5, $6}')"
+  case "$(said 'draftjob not sent')" in
+    *"input line is not empty"*) ok ;;
+    *) fail "a tmux message says the push was not sent, and why"
+       printf '        messages: %s\n' "$(T show-messages | tail -3)" ;;
+  esac
+  client_gone
+  assert_eq "push.log says it was held on a draft" "hook draftjob held-draft" "$(outcome_of_last_push)"
 }
 
 t_name_hook_presses_enter_only_on_its_own_line() {
@@ -499,8 +515,28 @@ t_name_hook_presses_enter_only_on_its_own_line() {
   assert_exit "a line that does not read back as typed is not sent (exit 3)" 3 "$code"
   sleep 0.5
   assert_eq "Enter was never pressed: Claude received no line" "" "$(cat "$log")"
-  assert_eq "push.log says it was not sent" "hook quietjob not sent: input line did not read back" \
-    "$(push_log | tail -1 | awk -F'\t' '{print $2, $5, $6}')"
+  # The typed characters were deleted again: the user's next Enter sends only
+  # what the user typed, not a stray /rename in front of it.
+  T send-keys -t "$pane" -l "mine"; T send-keys -t "$pane" Enter; sleep 0.5
+  assert_eq "what was typed is taken back before the user's next Enter" "mine" "$(cat "$log")"
+  assert_eq "push.log says it was taken back" "hook quietjob taken-back" "$(outcome_of_last_push)"
+}
+
+t_name_hook_does_not_type_into_copy_mode() {
+  local pane code log="$SCRATCH/mock-copy.log"
+  # In copy mode keys are copy-mode commands: `/` would start a search.
+  : > "$log"
+  pane="$(mock_window copywin "$log")"
+  T rename-window -t "$pane" copyjob
+  T copy-mode -t "$pane"
+  CLAUDE_TMUX_NAME_TIMEOUT=2 SUT_PANE="$pane" \
+    sut claude-tmux-name --from-hook "main:copyjob"; code=$?
+  assert_exit "a pane in copy mode is not typed into (exit 3)" 3 "$code"
+  assert_eq "it is still in plain copy mode, no search started" "copy-mode 0" \
+    "$(T display -p -t "$pane" '#{pane_mode} #{search_present}')"
+  T send-keys -t "$pane" -X cancel; sleep 0.3
+  assert_eq "Claude received nothing" "" "$(cat "$log")"
+  assert_eq "push.log says it was held in copy mode" "hook copyjob held-mode" "$(outcome_of_last_push)"
 }
 
 t_name_confirmed_push_is_logged() {
@@ -1335,6 +1371,7 @@ main() {
   t_name_unconfirmed_rename_fails
   t_name_hook_does_not_type_over_a_draft
   t_name_hook_presses_enter_only_on_its_own_line
+  t_name_hook_does_not_type_into_copy_mode
   t_name_confirmed_push_is_logged
   t_track_kicks_push_for_named_window
   t_name_repush_does_not_self_collide

@@ -320,7 +320,7 @@ common case is an unscrolled one. Rendering the thing and looking at it caught i
 what three rounds of format probes had not.
 
 
-## Amendment, 2026-08-19 — an indicator for the prompt, and landing on the text
+## Amendment, 2026-08-19 — an indicator for the prompt, and landing on the text — its prompt row superseded by the 2026-12-20 entry
 
 Two additions after living with the feature. Both are small; one of them cost a recommendation.
 

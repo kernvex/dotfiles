@@ -48,3 +48,25 @@ title only to confirm that a push landed, as the naming harness already does.
 - **A push is only typed into an empty prompt**, at a conversation's start or its next
   *your turn*. Typing over input in progress would corrupt it, and a queued command
   sent mid-turn was never tested.
+
+## Amendment, 2026-12-20 — what "only into an empty prompt" means for each push
+
+The `prefix ,` push (and the one at session start) types `/rename` without waiting for
+*your turn*: it runs once, from a hook, with no poll to retry from, and the *your turn*
+test needs a stamp a seat without the state hooks never has. Until now it did not check
+the input line either, and typed after a draft, so the draft went to Claude as a message
+with the command glued to its end.
+
+Every push now types only into an input line read off the screen as empty, never into a
+pane in copy mode, and presses Enter only on a line reading exactly `/rename <name>`;
+typing that never reads back is deleted again. A push that is held sends nothing, says
+why in a tmux message, and leaves the window with its new name, so the two ends differ
+until `prefix ,` is pressed again with the draft cleared. That is the price of never
+sending a message nobody wrote.
+
+Mid-turn is no longer untested: a `/rename` typed while Claude was working, with
+subagents running, ran at once as a local command (2.1.353). The watcher's push-back
+still waits for *your turn*, because it can.
+
+Every push, sent or not, is one line in `push.log` in claude-tmux's state folder, so a
+message Claude was not meant to get can be traced to what typed it.

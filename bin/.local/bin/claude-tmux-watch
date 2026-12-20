@@ -376,8 +376,9 @@ class Watcher:
     def retry_renames(self, conversations):
         """Run a /rename push-back again once the prompt it waited on is empty.
 
-        claude-tmux-name --from-claude exits 3 when it found Claude's prompt
-        not empty (a draft, a dialog, not at *your turn*) and typed nothing.
+        claude-tmux-name --from-claude exits 3 when it sent nothing: Claude's
+        prompt was not empty (a draft, a dialog, not at *your turn*), or what
+        it typed never read back and was deleted again.
         The handle is owed until it is typed or a newer /rename replaces it.
         """
         running = []

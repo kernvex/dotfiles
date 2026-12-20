@@ -31,14 +31,18 @@
 #   failure to confirm.
 #   Nothing reaches Claude but the /rename: every push types only into an
 #   EMPTY input line, read off the screen (a draft would be sent with it as
-#   one message), and presses Enter only once that line reads exactly
-#   `/rename <name>` (keys that did not land as typed would send something
-#   else). Otherwise nothing is sent, a display-message says why, and it
-#   exits 3. --from-claude also waits for *your turn* (claude-tmux-watch
-#   --can-type), because the watcher polls and can try again; --from-hook and
-#   --from-track run once, from a hook, so a held push is simply not made.
+#   one message), never into a pane in copy mode, and presses Enter only once
+#   that line reads exactly `/rename <name>`; typing that never reads back is
+#   deleted again rather than left for the next Enter. Otherwise nothing is
+#   sent and it exits 3. --from-claude also waits for *your turn*
+#   (claude-tmux-watch --can-type) and holds silently, because the watcher
+#   polls and tries again; --from-hook and --from-track run once, from a hook,
+#   so a held push is not made, and a tmux message says why. A push made
+#   mid-turn is safe: Claude runs a typed /rename at once (seen 2026-12-20 on
+#   2.1.353, with subagents running).
 #   Every push, sent or not, is one line in $STATE/push.log:
-#   <time> <how: hook|track|claude> <pane> <where> <name> <outcome>.
+#   <time> <how: hook|track|claude> <pane> <where> <name> <outcome>; the
+#   outcomes are listed at log_push.
 #
 # Sanitising follows tmux-session-here exactly: tmux treats `.` and `:` as
 # target-spec separators, so they become underscores; anything else outside
@@ -162,10 +166,9 @@ rename_window() { # <window-id> <name> — a rename that does not echo back
   { sleep 1; tmux set -wu -t "$1" @claude_naming 2>/dev/null; } &
 }
 
-# Claude's prompt is empty, so a command may be typed into it now. A draft
-# typed during a turn is still in the input box when it ends; a /rename
-# typed then would be sent with it as a prompt.
-prompt_empty() { # <pane>
+# Claude is at *your turn* with an empty input line, so a command may be
+# typed now: the watcher's own test, used by the push-back it retries.
+at_your_turn_and_empty() { # <pane>
   "${BASH_SOURCE[0]%/*}/claude-tmux-watch" --can-type "$1"
 }
 
@@ -175,8 +178,8 @@ input_line() { # <pane>
   tmux capture-pane -e -p -t "$1" | "${BASH_SOURCE[0]%/*}/claude-tmux-watch" --input
 }
 
-# Wait for the input line to read exactly <text>: typed keys take a moment to
-# be drawn.
+# Wait up to two seconds for the input line to read exactly <text>: typed
+# keys take a moment to be drawn.
 input_reads() { # <pane> <text>
   local _
   for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -188,7 +191,15 @@ input_reads() { # <pane> <text>
 
 # One line per push, sent or not, so a message Claude was not meant to get
 # can be traced to whatever typed it, or shown to have come from elsewhere.
-# Kept to its newest 1000 lines.
+# <outcome> is one of:
+#   confirmed       sent, and the pane title showed the name
+#   unconfirmed     sent (twice), and the title never showed it
+#   held-draft      not typed: the input line was not empty, or not showing
+#   held-mode       not typed: the pane was in copy mode, where keys are commands
+#   held-turn       not typed: not *your turn* yet (the watcher tries again)
+#   taken-back      typed, but the line never read back as typed: no Enter,
+#                   and the typed characters deleted again
+# Trimmed to its newest 1000 lines once it passes 2000.
 log_push() { # <how> <pane> <where> <name> <outcome>
   local log="$STATE/push.log"
   mkdir -p "$STATE"
@@ -202,33 +213,43 @@ log_push() { # <how> <pane> <where> <name> <outcome>
 #
 # Enter is what sends, and it sends whatever the input line holds. So nothing
 # is typed unless the line is empty (a draft would be sent with the command as
-# one message), and Enter is pressed only on a line reading exactly what was
-# typed: otherwise the keys did not land as typed, and Enter would send
-# something other than a /rename. Either way nothing is sent, the reason is
-# shown and logged, and it exits 3.
-push_rename() { # <pane> <name> <where> <how> [gated] — exit 0 sent, 1 unconfirmed, 3 not sent
-  local pane="$1" final="$2" where="$3" how="$4" typed="/rename $2" title deadline try
+# one message) and the pane is out of copy mode (where keys are copy-mode
+# commands), and Enter is pressed only on a line reading exactly what was
+# typed: otherwise the keys did not land as typed, so they are deleted again
+# rather than left for the next Enter to send. In every such case nothing has
+# been sent, the reason is logged (and, from a hook, shown), and it exits 3.
+#
+# Exit 0 confirmed, 1 sent but unconfirmed, 3 nothing sent.
+push_rename() { # <pane> <name> <where> <how> [gated]
+  local pane="$1" final="$2" where="$3" how="$4" gated="${5:-}" typed="/rename $2"
+  local sent=0 line deadline try
+  hold() { # <outcome> <why>
+    log_push "$how" "$pane" "$where" "$final" "$1"
+    [ -n "$gated" ] || tmux display-message "claude-tmux-name: /rename $final not sent in $where: $2"
+    return 3
+  }
   for try in 1 2; do
-    if [ -n "${5:-}" ] && ! prompt_empty "$pane"; then
-      log_push "$how" "$pane" "$where" "$final" "held: not your turn or input line not empty"
-      return 3                  # not typed: the caller tries again later
-    fi
-    if [ "$(input_line "$pane")" != "" ] || ! input_line "$pane" >/dev/null; then
-      log_push "$how" "$pane" "$where" "$final" "held: input line not empty"
-      tmux display-message "claude-tmux-name: /rename $final not typed in $where: Claude's input line is not empty"
-      return 3
+    if [ -n "$gated" ]; then
+      at_your_turn_and_empty "$pane" || { [ $sent = 1 ] && break; hold held-turn ""; return; }
+    else
+      if [ "$(tmux display -p -t "$pane" '#{pane_in_mode}')" = 1 ]; then
+        [ $sent = 1 ] && break; hold held-mode "the pane is in copy mode"; return
+      fi
+      if ! line="$(input_line "$pane")" || [ -n "$line" ]; then
+        [ $sent = 1 ] && break; hold held-draft "Claude's input line is not empty"; return
+      fi
     fi
     tmux send-keys -t "$pane" -l "$typed"
     if ! input_reads "$pane" "$typed"; then
-      log_push "$how" "$pane" "$where" "$final" "not sent: input line did not read back"
-      tmux display-message "claude-tmux-name: /rename $final not sent in $where: Claude's input line did not read back as typed"
-      return 3
+      tmux send-keys -t "$pane" -N "${#typed}" BSpace
+      [ $sent = 1 ] && break
+      hold taken-back "Claude's input line did not read back as typed"; return
     fi
     tmux send-keys -t "$pane" Enter
+    sent=1
     deadline=$(( $(date +%s) + TIMEOUT ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
-      title="$(tmux display -p -t "$pane" '#{pane_title}')"
-      case "$title" in *"$final")
+      case "$(tmux display -p -t "$pane" '#{pane_title}')" in *"$final")
         log_push "$how" "$pane" "$where" "$final" confirmed
         return 0;;
       esac
