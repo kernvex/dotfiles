@@ -32,3 +32,13 @@ hs.urlevent.bind("slots", function(_, params)
     slots[verb](digit)
   end
 end)
+
+-- Meeting mode (ADR 0018). Global for the same reason as `slots`:
+-- `hs -c "print(meeting.status())"`. Reached as `hammerspoon://meeting`, the
+-- same one-way URL event a Karabiner key fires for the slots, and by the key
+-- the private config names, if it names one. `resume` picks a meeting back up
+-- if Hammerspoon reloaded in the middle of it.
+meeting = require("meeting")
+meeting.resume()
+meeting.bind()
+hs.urlevent.bind("meeting", function() meeting.toggle() end)

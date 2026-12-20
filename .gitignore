@@ -15,6 +15,11 @@ fish/.config/fish/functions/
 # into the package directory cannot be committed by accident. The tracked
 # documentation of the format is slot-table.example.lua, which uses invented names.
 hammerspoon/.hammerspoon/slot-table.lua
+# Meeting mode's private config names this machine's displays, its recordings share
+# and later the recorders' addresses and passwords. It lives at
+# ~/.config/meeting-mode/config.lua; these catch a copy made beside the example.
+hammerspoon/.hammerspoon/meeting-mode.lua
+hammerspoon/.hammerspoon/config.lua
 # A machine's own colour rules for the sessionizer live at
 # ~/.config/tmux-sessionizer/colour-rules, beside the linked config and never here.
 # Listed for the same reason: a folded stow would put the file in this directory.
