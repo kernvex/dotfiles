@@ -449,6 +449,77 @@ t_name_unconfirmed_rename_fails() {
   assert_exit "unconfirmed rename exits 1" 1 "$code"
 }
 
+# --- what reaches Claude when prefix , pushes a name --------------------------
+# The push types `/rename <name>` and presses Enter. Enter is what sends: if the
+# input line holds anything else at that moment (a draft, a dialog, typing that
+# did not land as typed), Enter sends THAT to Claude as a message. So the push
+# types only into an empty input line and presses Enter only on a line reading
+# exactly `/rename <name>`; every push, sent or not, is one line in push.log.
+push_log() { cat "$SCRATCH/.local/state/claude-tmux/push.log" 2>/dev/null; }
+input_of() { T capture-pane -e -p -t "$1" | "$HERE/claude-tmux-watch" --input; }
+mock_window() { # <win-name> <mock-log> [shell prefix] — window running the mock, prints its pane
+  local pane
+  pane="$(T new-window -P -F '#{pane_id}' -t main -n "$1" -c "$SCRATCH" \
+    "${3:-}PATH=$SHIM:$PATH MOCK_LOG=$2 exec 2.1.999")"
+  until_ok 3 is_mock "$pane"
+  # Drawn first: a key typed before the mock draws its input box is wiped off
+  # the screen while the terminal still holds it.
+  until_ok 3 input_is_empty "$pane"
+  printf '%s\n' "$pane"
+}
+input_is_empty() { [ "$(input_of "$1")" = "" ] && input_of "$1" >/dev/null; }
+
+t_name_hook_does_not_type_over_a_draft() {
+  local pane code log="$SCRATCH/mock-draft.log"
+  : > "$log"
+  pane="$(mock_window draftwin "$log")"
+  T send-keys -t "$pane" -l "half a thought"; sleep 0.3
+  T rename-window -t "$pane" draftjob
+  CLAUDE_TMUX_NAME_TIMEOUT=2 SUT_PANE="$pane" \
+    sut claude-tmux-name --from-hook "main:draftjob"; code=$?
+  assert_exit "with a draft in Claude's input line, the push is held (exit 3)" 3 "$code"
+  sleep 0.5
+  assert_eq "Claude receives nothing: the draft is not sent" "" "$(cat "$log")"
+  assert_eq "the draft is left exactly as it was" "half a thought" "$(input_of "$pane")"
+  assert_eq "push.log says the push was held and why" \
+    "hook draftjob held: input line not empty" \
+    "$(push_log | tail -1 | awk -F'\t' '{print $2, $5, $6}')"
+}
+
+t_name_hook_presses_enter_only_on_its_own_line() {
+  local pane code log="$SCRATCH/mock-noecho.log"
+  # A terminal that does not echo: the input line never reads back as typed.
+  # Whatever the cause in real life (a dialog, keys landing elsewhere), Enter
+  # pressed then would send the line's real contents, not a /rename.
+  : > "$log"
+  pane="$(mock_window noechowin "$log" "stty -echo; ")"
+  T rename-window -t "$pane" quietjob
+  CLAUDE_TMUX_NAME_TIMEOUT=2 SUT_PANE="$pane" \
+    sut claude-tmux-name --from-hook "main:quietjob"; code=$?
+  assert_exit "a line that does not read back as typed is not sent (exit 3)" 3 "$code"
+  sleep 0.5
+  assert_eq "Enter was never pressed: Claude received no line" "" "$(cat "$log")"
+  assert_eq "push.log says it was not sent" "hook quietjob not sent: input line did not read back" \
+    "$(push_log | tail -1 | awk -F'\t' '{print $2, $5, $6}')"
+}
+
+t_name_confirmed_push_is_logged() {
+  local pane code log="$SCRATCH/mock-logged.log"
+  : > "$log"
+  pane="$(mock_window loggedwin "$log")"
+  T rename-window -t "$pane" loggedjob
+  SUT_PANE="$pane" sut claude-tmux-name --from-hook "main:loggedjob"; code=$?
+  assert_exit "an empty input line is pushed into (exit 0)" 0 "$code"
+  assert_eq "Claude receives exactly the /rename" "/rename loggedjob" "$(cat "$log")"
+  assert_eq "push.log records a confirmed push: how, pane, where, name, outcome" \
+    "hook $pane main:loggedjob loggedjob confirmed" \
+    "$(push_log | tail -1 | awk -F'\t' '{print $2, $3, $4, $5, $6}')"
+  case "$(push_log | tail -1 | cut -f1)" in
+    20[0-9][0-9]-[01][0-9]-[0-3][0-9]T*) ok ;;
+    *) fail "a push.log line starts with an ISO time" ;;
+  esac
+}
+
 t_track_kicks_push_for_named_window() {
   local pane uuid="99999999-8888-7777-6666-555555555555"
   pane="$(new_claude_window kicked)"
@@ -1262,6 +1333,9 @@ main() {
   t_name_pushes_before_any_log_exists
   t_name_no_claude_pane_is_noop
   t_name_unconfirmed_rename_fails
+  t_name_hook_does_not_type_over_a_draft
+  t_name_hook_presses_enter_only_on_its_own_line
+  t_name_confirmed_push_is_logged
   t_track_kicks_push_for_named_window
   t_name_repush_does_not_self_collide
   t_name_survives_a_server_restart

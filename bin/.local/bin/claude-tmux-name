@@ -29,11 +29,16 @@
 #   Every push verifies `#{pane_title}` ends with the resolved name within
 #   TIMEOUT seconds, retries once, and exits 1 (with a display-message) on
 #   failure to confirm.
-#   --from-hook and --from-track type without the empty-prompt gate: they run
-#   once, from a hook, with no later poll to retry from, and the gate needs a
-#   stamped *your turn*, which a seat without the state hooks never has. So a
-#   window renamed while a draft sits in Claude's input box has `/rename`
-#   typed after the draft.
+#   Nothing reaches Claude but the /rename: every push types only into an
+#   EMPTY input line, read off the screen (a draft would be sent with it as
+#   one message), and presses Enter only once that line reads exactly
+#   `/rename <name>` (keys that did not land as typed would send something
+#   else). Otherwise nothing is sent, a display-message says why, and it
+#   exits 3. --from-claude also waits for *your turn* (claude-tmux-watch
+#   --can-type), because the watcher polls and can try again; --from-hook and
+#   --from-track run once, from a hook, so a held push is simply not made.
+#   Every push, sent or not, is one line in $STATE/push.log:
+#   <time> <how: hook|track|claude> <pane> <where> <name> <outcome>.
 #
 # Sanitising follows tmux-session-here exactly: tmux treats `.` and `:` as
 # target-spec separators, so they become underscores; anything else outside
@@ -164,27 +169,79 @@ prompt_empty() { # <pane>
   "${BASH_SOURCE[0]%/*}/claude-tmux-watch" --can-type "$1"
 }
 
-push_rename() { # <pane> <name> <where> [gated] — type /rename, verify by pane title
-  local pane="$1" final="$2" title deadline try
+# What is typed on Claude's input line, read off the screen; exit 1 when no
+# input line shows (a dialog in its place, no Claude).
+input_line() { # <pane>
+  tmux capture-pane -e -p -t "$1" | "${BASH_SOURCE[0]%/*}/claude-tmux-watch" --input
+}
+
+# Wait for the input line to read exactly <text>: typed keys take a moment to
+# be drawn.
+input_reads() { # <pane> <text>
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ "$(input_line "$1")" = "$2" ] && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+# One line per push, sent or not, so a message Claude was not meant to get
+# can be traced to whatever typed it, or shown to have come from elsewhere.
+# Kept to its newest 1000 lines.
+log_push() { # <how> <pane> <where> <name> <outcome>
+  local log="$STATE/push.log"
+  mkdir -p "$STATE"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$@" >> "$log"
+  if [ "$(wc -l < "$log")" -gt 2000 ]; then
+    tail -n 1000 "$log" > "$log.$$" && mv "$log.$$" "$log"
+  fi
+}
+
+# Type `/rename <name>` into Claude and send it, verified by the pane title.
+#
+# Enter is what sends, and it sends whatever the input line holds. So nothing
+# is typed unless the line is empty (a draft would be sent with the command as
+# one message), and Enter is pressed only on a line reading exactly what was
+# typed: otherwise the keys did not land as typed, and Enter would send
+# something other than a /rename. Either way nothing is sent, the reason is
+# shown and logged, and it exits 3.
+push_rename() { # <pane> <name> <where> <how> [gated] — exit 0 sent, 1 unconfirmed, 3 not sent
+  local pane="$1" final="$2" where="$3" how="$4" typed="/rename $2" title deadline try
   for try in 1 2; do
-    if [ -n "${4:-}" ] && ! prompt_empty "$pane"; then
+    if [ -n "${5:-}" ] && ! prompt_empty "$pane"; then
+      log_push "$how" "$pane" "$where" "$final" "held: not your turn or input line not empty"
       return 3                  # not typed: the caller tries again later
     fi
-    tmux send-keys -t "$pane" -l "/rename $final"
+    if [ "$(input_line "$pane")" != "" ] || ! input_line "$pane" >/dev/null; then
+      log_push "$how" "$pane" "$where" "$final" "held: input line not empty"
+      tmux display-message "claude-tmux-name: /rename $final not typed in $where: Claude's input line is not empty"
+      return 3
+    fi
+    tmux send-keys -t "$pane" -l "$typed"
+    if ! input_reads "$pane" "$typed"; then
+      log_push "$how" "$pane" "$where" "$final" "not sent: input line did not read back"
+      tmux display-message "claude-tmux-name: /rename $final not sent in $where: Claude's input line did not read back as typed"
+      return 3
+    fi
     tmux send-keys -t "$pane" Enter
     deadline=$(( $(date +%s) + TIMEOUT ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
       title="$(tmux display -p -t "$pane" '#{pane_title}')"
-      case "$title" in *"$final") return 0;; esac
+      case "$title" in *"$final")
+        log_push "$how" "$pane" "$where" "$final" confirmed
+        return 0;;
+      esac
       sleep 0.5
     done
   done
-  tmux display-message "claude-tmux-name: /rename \"$final\" not confirmed in $3"
+  log_push "$how" "$pane" "$where" "$final" unconfirmed
+  tmux display-message "claude-tmux-name: /rename \"$final\" not confirmed in $where"
   return 1
 }
 
-deliver() { # <window-target>
-  local win="$1" pane raw cwd wid final
+deliver() { # <window-target> <how: hook|track>
+  local win="$1" how="$2" pane raw cwd wid final
   # Re-entry guard: our own rename-window below re-fires after-rename-window.
   if [ "$(tmux show -wv -t "$win" @claude_naming 2>/dev/null)" = "1" ]; then
     return 0
@@ -195,7 +252,7 @@ deliver() { # <window-target>
   wid="$(tmux display -p -t "$win" '#{window_id}')"
   final="$(taken_names "$cwd" "$wid" | resolve_name "$raw")" || return 0
   [ "$final" = "$raw" ] || rename_window "$wid" "$final"
-  push_rename "$pane" "$final" "$win"
+  push_rename "$pane" "$final" "$win" "$how"
 }
 
 take_claude_rename() { # <pane> <typed> — Claude's /rename becomes the window's name
@@ -218,7 +275,7 @@ take_claude_rename() { # <pane> <typed> — Claude's /rename becomes the window'
     rename_window "$wid" "$final"
   fi
   [ "$final" = "$typed" ] && return 0
-  push_rename "$pane" "$final" "$(tmux display -p -t "$pane" '#{session_name}:#{window_index}')" gated
+  push_rename "$pane" "$final" "$(tmux display -p -t "$pane" '#{session_name}:#{window_index}')" claude gated
 }
 
 case "${1:-}" in
@@ -228,11 +285,11 @@ case "${1:-}" in
     ;;
   --from-hook)
     [ $# -ge 2 ] || { echo "usage: claude-tmux-name --from-hook <session:window>" >&2; exit 2; }
-    deliver "$2"
+    deliver "$2" hook
     ;;
   --from-track)
     [ $# -ge 2 ] || { echo "usage: claude-tmux-name --from-track <pane_id>" >&2; exit 2; }
-    deliver "$(tmux display -p -t "$2" '#{session_name}:#{window_index}')"
+    deliver "$(tmux display -p -t "$2" '#{session_name}:#{window_index}')" track
     ;;
   --from-claude)
     [ $# -ge 3 ] || { echo "usage: claude-tmux-name --from-claude <pane_id> <name>" >&2; exit 2; }

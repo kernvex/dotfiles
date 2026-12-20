@@ -38,9 +38,11 @@ shows, and teach the recogniser in `claude-tmux-watch --input` what it looks lik
 
 ## Known limits
 
-- **`prefix ,` is not gated.** Pushing a window's name into Claude with `prefix ,` (and
-  the push at session start) types `/rename` without the empty-input check, because
-  there is no poll to retry from. Don't press it while a draft is in the prompt.
+- **`prefix ,` with a draft in Claude's prompt does not rename Claude.** The push types
+  only into an empty input line and presses Enter only on a line reading exactly
+  `/rename <name>`, so a draft is never sent. The window is still renamed, and a tmux
+  message says Claude was not. Clear the draft and press `prefix ,` again. (Before
+  2026-12-20 the push typed after the draft and sent both as one message.)
 - **A watcher restart can replay.** If `claude-tmux-watch` crashes and restarts, it
   treats renames and colours since the conversation started as new. If it dies between
   typing a colour push and reading it back, its successor takes that colour for one you
@@ -74,6 +76,22 @@ version starts. A pass is recorded in `~/.local/state/claude-tmux/probe-verified
   commands, so it costs no tokens.
 - It leaves its typed commands in Claude's prompt history and one entry for its own
   folder in `~/.claude.json`. Both are harmless.
+
+## A window name that reached Claude as a plain message
+
+**You would see:** Claude answering a message that is just a window name, such as
+`Tmux`, with no `/rename` in front.
+
+**What is known:** this happened twice before 2026-12-20. In both cases Claude recorded
+no `/rename` attempt at all, only the bare name. A real Claude given exactly what the
+push types (idle, mid-turn, after a model turn, pushed twice, in a `claude attach` view)
+always recorded a `/rename`. So the likeliest cause is the name being typed with no tmux
+prompt open, but that was never proved.
+
+**Do:** look in `~/.local/state/claude-tmux/push.log`. Every push since 2026-12-20 is one
+line there: time, how it started (`hook` for `prefix ,`, `track` at session start,
+`claude` for a push-back), pane, window, name and outcome. A bare message at a time with
+no push line did not come from the push.
 
 ## Not the sessionizer: scrollback cut off in one Claude pane
 
