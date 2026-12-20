@@ -243,9 +243,9 @@ x end-of-line
 assert_ne "precondition: the cursor is away from the text's first character" \
   "${#INDENT}" "$(fmt '#{copy_cursor_x}')"
 
-# THE PILL, while the prompt is open and before anything is typed. This is the
-# whole of option A: the prompt draws on the pill ROW, so the indicator has to
-# sit beside COPY rather than replace it — and the capture proves both are up
+# THE PILL, while the prompt is open and before anything is typed. The prompt
+# draws on the blank row above the bar, so LINE stands just above COPY and must
+# not replace it — and the capture proves both are up
 # at once. Only the outer client can be in this state at all.
 #
 # The right end of the bar, digits dropped so a clock tick is not a difference.

@@ -26,10 +26,9 @@ T -f "$CONF" new-session -d -s modes -x 80 -y 24 \
   'printf "needle one\nneedle two\n"; exec sleep 600' \
   || { echo "could not start scratch server"; exit 1; }
 
-# THE PILLS LIVE IN @pills NOW, not directly in status-left. They are drawn in
-# two places — the bar itself, and message-format, which repaints that row while
-# a command prompt is open and would otherwise cover them. One definition read
-# from both is the only version of that which cannot drift.
+# THE PILLS LIVE IN @pills, not directly in status-left: the one place they are
+# defined. (message-format once repainted them too, when prompts drew on the
+# pill row; see test-tmux-prompt-row for why they no longer do.)
 case "$(T show -gv @pills)" in
   *PREFIX*VISUAL*COPY*SEARCH*) ;;
   *) echo "@pills carries no pill segments — is the conf edit in place?"
@@ -111,27 +110,26 @@ expect "cancel clears every pill" "$(left)" \
 #
 # Only the options can be checked here. #{message} is empty unless a prompt is
 # actually open, and opening one needs a real client — so the RENDERED pill,
-# beside a lit COPY, is asserted in test-tmux-copy-mode-lines, which already
+# above a lit COPY, is asserted in test-tmux-copy-mode-lines, which already
 # keeps a nested server around for exactly that.
 
 MAROON="$(T show -gv @thm_maroon)"
 [ -n "$MAROON" ] || { echo "theme never loaded — @thm_maroon empty"; exit 1; }
 
-# The prompt is drawn on status line 0 by default, which here is the blank
-# breathing row ABOVE the bar. Moving it to 1 is what puts the indicator on the
-# pill row at all, which is the whole of the "beside COPY" requirement.
-expect "the prompt is drawn on the pill row, not the blank one" \
-  "$(T show -gv message-line)" has 1
+# Prompts and messages draw on line 0, the blank breathing row ABOVE the bar.
+# On the pill row they showed the pills through every cell they did not write;
+# what they draw is asserted in test-tmux-prompt-row.
+expect "the prompt is drawn on the blank row above the bar" \
+  "$(T show -gv message-line)" has 0
 
-# A width is what keeps the rest of the bar alive: measured, an unconstrained
-# prompt area blanks the whole row and only the session and clock survive to
-# its right.
-expect "the prompt area is width-constrained so the bar survives around it" \
-  "$(T show -gv message-style)" has "width="
+# No width: on the blank row there is nothing to keep visible around a prompt,
+# and a width would only cut a long message short.
+expect "the prompt area is not width-constrained" \
+  "$(T show -gv message-style)" not "width="
 
 MSG="$(T show -gv message-format)"
-expect "message-format repaints the pills, so the prompt sits beside them" \
-  "$MSG" has "@pills"
+expect "message-format no longer repaints the pills: COPY stays on its own row" \
+  "$MSG" not "@pills"
 expect "and adds a LINE pill on the theme's unspent maroon" \
   "$MSG" has LINE has "@thm_maroon"
 expect "still expands the prompt text itself" \

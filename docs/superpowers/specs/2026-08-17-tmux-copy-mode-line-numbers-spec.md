@@ -451,3 +451,21 @@ restore is guarded on `n > 0` and the cursor-row restore was inside that same gu
 the end of the buffer — where copy mode starts, so the common case rather than an edge —
 `scroll_position` is 0, so `n` is 0, and the row restore was skipped along with the scroll. The
 guard was sized for one of the two restores it was wrapping.
+
+
+## Amendment, 2026-12-20 — prompts move to the row above the bar
+
+The LINE pill no longer sits beside COPY: it sits just above it. `message-line` is back to 0,
+the blank breathing row, and `message-format` no longer repaints the pills.
+
+A prompt or message draws only the cells it writes; every other cell in its area keeps the row
+underneath. On the pill row that meant `prefix ,`, after a few characters were deleted, showed
+the tail of the window's pill after the cursor in the pill's colours, reading as a different
+name, and a short message read as itself plus the end of a pill. The first version had
+`fill=` on `message-style`, which clears those cells, but in tmux 3.7 `fill` paints the whole
+row and hid the windows, session and clock while a prompt was open; a review removed it, and
+the bleed-through began. Row 0 has nothing under it, so neither trade-off is needed there.
+The `width=` went with it, since it would only cut long messages short.
+
+`test-tmux-prompt-row` pins what an attached client draws: the prompt row holds exactly the
+typed text, the bar is unchanged while a prompt is open, and a message reads as itself.
