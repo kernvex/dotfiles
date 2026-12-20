@@ -147,13 +147,13 @@ preview() { # <session>
 }
 # What a window's line carries before its index: its glyph, or nothing.
 window_mark() { # <session> <window name>
-  preview "$1" | perl -CSD -ne 'BEGIN { $w = shift } print "$1\n" and exit if /^(\S*)\s+\d+  \Q$w\E$/' "$2"
+  preview "$1" | perl -CSD -ne 'BEGIN { $w = shift } print "$1\n" and exit if /^(\S*(?: \d+)?)\s+\d+  \Q$w\E$/' "$2"
 }
 # What a pane's line carries, under a split window: the glyph, or nothing.
 pane_mark() { # <session> <window name> <pane index>
   preview "$1" | perl -CSD -ne 'BEGIN { ($w, $p) = @ARGV; @ARGV = () }
-    $in = /\d+  \Q$w\E$/ ? 1 : /^\S*\s+\d+  / ? 0 : $in;
-    print "$1\n" and exit if $in && /^(\S*)\s+[\x{251C}\x{2514}] \Q$p\E  /' "$2" "$3"
+    $in = /\d+  \Q$w\E$/ ? 1 : /^\S*(?: \d+)?\s+\d+  / ? 0 : $in;
+    print "$1\n" and exit if $in && /^(\S*(?: \d+)?)\s+[\x{251C}\x{2514}] \Q$p\E  /' "$2" "$3"
 }
 shows() { # <description> <want> <got>
   if [ "$2" = "$3" ]; then ok; else bad "$1" "want [$2], got [$3]"; fi; }
@@ -255,13 +255,13 @@ event "$P" stop
 # ==========================================================================
 begin 08-subagent-backgrounded
 through "$P" '"SubagentStart"'
-shows "a subagent starting is counted beside working" "◐1" "$(window_mark teapot brew)"
+shows "a subagent starting is counted beside working" "◐ 1" "$(window_mark teapot brew)"
 through "$P" '"hook_event_name":"Stop"'
-shows "the parent's turn ending with a subagent still running is your turn, counted" "●1" "$(window_mark teapot brew)"
+shows "the parent's turn ending with a subagent still running is your turn, counted" "● 1" "$(window_mark teapot brew)"
 through "$P" '"SubagentStop"' '"agent_type":""'
-shows "a SubagentStop for an agent that never started counts nothing down" "●1" "$(window_mark teapot brew)"
+shows "a SubagentStop for an agent that never started counts nothing down" "● 1" "$(window_mark teapot brew)"
 through "$P" '"PreToolUse"' '"agent_id"'
-shows "a subagent's own tool call does not make the conversation working" "●1" "$(window_mark teapot brew)"
+shows "a subagent's own tool call does not make the conversation working" "● 1" "$(window_mark teapot brew)"
 through "$P" '"SubagentStop"' '"agent_type":"general-purpose"'
 shows "the subagent stopping counts it down" "●" "$(window_mark teapot brew)"
 through "$P" '"UserPromptSubmit"'
@@ -276,15 +276,15 @@ second() { sed 's/a000000000000000[0-9a-f]/a00000000000000ff/g' "$FIXTURES/event
 event "$P" user-prompt-submit
 event "$P" subagent-start
 second subagent-start
-shows "two subagents running are counted as two" "◐2" "$(window_mark teapot brew)"
+shows "two subagents running are counted as two" "◐ 2" "$(window_mark teapot brew)"
 event "$P" stop
-shows "and still two at your turn" "●2" "$(window_mark teapot brew)"
+shows "and still two at your turn" "● 2" "$(window_mark teapot brew)"
 event "$P" subagent-stop-unpaired-side-agent
-shows "an unpaired SubagentStop leaves two" "●2" "$(window_mark teapot brew)"
+shows "an unpaired SubagentStop leaves two" "● 2" "$(window_mark teapot brew)"
 second subagent-stop
-shows "one stopping leaves one" "●1" "$(window_mark teapot brew)"
+shows "one stopping leaves one" "● 1" "$(window_mark teapot brew)"
 second subagent-stop
-shows "the same one stopping again leaves one" "●1" "$(window_mark teapot brew)"
+shows "the same one stopping again leaves one" "● 1" "$(window_mark teapot brew)"
 event "$P" subagent-stop
 shows "the last stopping leaves none" "●" "$(window_mark teapot brew)"
 
@@ -292,13 +292,13 @@ shows "the last stopping leaves none" "●" "$(window_mark teapot brew)"
 # waits at your turn: the most urgent thing on the pane.
 begin 17-subagent-permission-approved
 through "$P" '"hook_event_name":"Stop"'
-shows "17: your turn with the subagent running" "●1" "$(window_mark teapot brew)"
+shows "17: your turn with the subagent running" "● 1" "$(window_mark teapot brew)"
 through "$P" '"PermissionRequest"'
 shows "a subagent's permission prompt is needs permission" "!" "$(window_mark teapot brew)"
 through "$P" '"SubagentStop"' '"agent_type":""'
 shows "a side agent stopping does not close the subagent's prompt" "!" "$(window_mark teapot brew)"
 through "$P" '"PostToolUse"' '"agent_id"'
-shows "the approved tool finishing is your turn again, still counted" "●1" "$(window_mark teapot brew)"
+shows "the approved tool finishing is your turn again, still counted" "● 1" "$(window_mark teapot brew)"
 through "$P" '"SubagentStop"' '"agent_type":"general-purpose"'
 shows "17: the subagent stopping counts it down" "●" "$(window_mark teapot brew)"
 
@@ -306,7 +306,7 @@ begin 18-subagent-permission-denied-no
 through "$P" '"PermissionRequest"'
 shows "18: the subagent's prompt is needs permission" "!" "$(window_mark teapot brew)"
 through "$P" '"PostToolBatch"' '"agent_id"'
-shows "a subagent's prompt refused is your turn again, still counted" "●1" "$(window_mark teapot brew)"
+shows "a subagent's prompt refused is your turn again, still counted" "● 1" "$(window_mark teapot brew)"
 through "$P" '"SubagentStop"' '"agent_type":"general-purpose"'
 through "$P" '"SessionEnd"'
 shows "18: the conversation ending shows no state" "" "$(window_mark teapot brew)"
@@ -316,12 +316,12 @@ shows "18: the conversation ending shows no state" "" "$(window_mark teapot brew
 event "$P" session-start-startup
 event "$P" subagent-start
 event "$P" stop
-shows "setup: one subagent running" "●1" "$(window_mark teapot brew)"
+shows "setup: one subagent running" "● 1" "$(window_mark teapot brew)"
 # SessionStart is also sent after a compaction (source "compact", not among the
 # captures), which may come in the middle of a turn: the conversation goes on.
 event "$P" user-prompt-submit
 sed 's/"source":"resume"/"source":"compact"/' "$FIXTURES/events/session-start-resume.json" | hook "$P"
-shows "a SessionStart after compaction keeps the state and the subagents" "◐1" "$(window_mark teapot brew)"
+shows "a SessionStart after compaction keeps the state and the subagents" "◐ 1" "$(window_mark teapot brew)"
 event "$P" stop
 event "$P" session-start-resume
 shows "a conversation started again counts none of the last one's subagents" "●" "$(window_mark teapot brew)"
@@ -360,8 +360,8 @@ event "$A" user-prompt-submit
 event "$A" subagent-start
 sed 's/a000000000000000[0-9a-f]/a00000000000000ee/g' "$FIXTURES/events/subagent-start.json" | hook "$B"
 sed 's/a000000000000000[0-9a-f]/a00000000000000ef/g' "$FIXTURES/events/subagent-start.json" | hook "$B"
-shows "panes tied on a state show the subagents of all of them" "◐3" "$(window_mark kettle pour)"
-shows "and each pane its own" "◐2" "$(pane_mark kettle pour "$(idx "$B")")"
+shows "panes tied on a state show the subagents of all of them" "◐ 3" "$(window_mark kettle pour)"
+shows "and each pane its own" "◐ 2" "$(pane_mark kettle pour "$(idx "$B")")"
 event "$A" permission-request-bash
 shows "a state beside no count shows none, whoever has subagents" "!" "$(window_mark kettle pour)"
 
@@ -379,7 +379,7 @@ start_picker() { # -> RUN, RC
 list()   { T capture-pane -p -t "$RUN" 2>/dev/null | perl -CSD -pe 's/[\x{256D}\x{2502}\x{2570}].*//'; }
 listed() { list | grep -F 'walk/stool' >/dev/null; }
 row_mark() { # <session>  -> what its row shows before [TMUX], or nothing
-  list | perl -CSD -ne 'BEGIN { $s = shift } print "$1\n" and exit if /(?:^|\s)([^\s>\x{258C}]*)\s*\[TMUX\] \Q$s\E\s*$/' "$1"
+  list | perl -CSD -ne 'BEGIN { $s = shift } print "$1\n" and exit if /(?:^|\s)([^\s>\x{258C}]*(?: \d+)?)\s*\[TMUX\] \Q$s\E\s*$/' "$1"
 }
 quit() {
   T send-keys -t "$RUN" Escape
@@ -397,8 +397,8 @@ event "$B" stop
 event "$S" stop
 event "$Q" subagent-start
 if start_picker; then ok; else bad "the picker draws again" "pane: [$(list)]"; fi
-shows "a session's row counts its subagents beside working" "◐1" "$(row_mark ladle)"
-shows "a session's row is your turn once every pane is, counting all their subagents" "●3" "$(row_mark kettle)"
+shows "a session's row counts its subagents beside working" "◐ 1" "$(row_mark ladle)"
+shows "a session's row is your turn once every pane is, counting all their subagents" "● 3" "$(row_mark kettle)"
 quit
 
 # --------------------------------------------------------------------------

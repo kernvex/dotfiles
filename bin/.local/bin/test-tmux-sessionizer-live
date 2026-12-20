@@ -166,7 +166,7 @@ listed() { list | grep -F 'walk/stool' >/dev/null; }
 has_row() { list | grep -F "[TMUX] $1" >/dev/null; }
 no_row()  { ! has_row "$1"; }
 row_mark() { # <session>  -> what its row shows before [TMUX], or nothing
-  list | perl -CSD -ne 'BEGIN { $s = shift } print "$1\n" and exit if /(?:^|\s)([^\s>\x{258C}]*)\s*\[TMUX\] \Q$s\E\s*$/' "$1"
+  list | perl -CSD -ne 'BEGIN { $s = shift } print "$1\n" and exit if /(?:^|\s)([^\s>\x{258C}]*(?: \d+)?)\s*\[TMUX\] \Q$s\E\s*$/' "$1"
 }
 mark_is() { [ "$(row_mark "$1")" = "$2" ]; }
 # What is typed in the search box: the prompt line, below the list.
@@ -223,7 +223,7 @@ start_picker
 # the state again.
 T send-keys -t "$RUN" -l teapot
 until_ok 10 pointing_at brew || bad "setup: the cursor is on teapot" "preview: [$(preview)]"
-window_mark() { preview | perl -CSD -ne 'print "$1\n" and exit if /^(\S*)\s+\d+  brew$/'; }
+window_mark() { preview | perl -CSD -ne 'print "$1\n" and exit if /^(\S*(?: \d+)?)\s+\d+  brew$/'; }
 window_is() { [ "$(window_mark)" = "$1" ]; }
 event "$TEAPOT" user-prompt-submit
 if within_ms 2000 window_is "◐"; then ok
