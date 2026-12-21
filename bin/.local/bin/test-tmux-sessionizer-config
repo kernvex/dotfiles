@@ -201,5 +201,26 @@ open_picker
 if until_ok 5 marked_first; then ok; else bad "the configured store's marks are listed" "pane: [$(screen)]"; fi
 said_nothing "with a mark"
 
+# --------------------------------------------------------------------------
+# Projects linked into the setup folder from elsewhere are listed, and so is
+# what is in them to three levels below setup, and no deeper. A link is no
+# directory to a bare find, so without following it they were never listed.
+# --------------------------------------------------------------------------
+SETUP="$HOME_DIR/Documents/Projects/setup"
+mkdir -p "$SETUP" "$HOME_DIR/elsewhere/linked/one/two/three"
+ln -s "$HOME_DIR/elsewhere/linked" "$SETUP/linked"
+# The query keeps the rows in question on screen, however long the list grows.
+row()    { screen | perl -CSD -pe 's/[\x{256D}\x{2502}\x{2570}].*//' | grep -E "^. +$1 *\$" >/dev/null; }
+no_row() { ! row "$1"; }
+open_picker
+T send-keys -t "$RUN" -l "setup/linked"
+for p in linked linked/one linked/one/two; do
+  if until_ok 5 row "$SETUP/$p"; then ok; else bad "setup/$p is listed" "pane: [$(screen)]"; fi
+done
+if until_ok 2 no_row "$SETUP/linked/one/two/three"; then ok
+else bad "nothing deeper than three levels below setup is listed" "pane: [$(screen)]"; fi
+T send-keys -t "$RUN" C-u
+said_nothing "with a linked project"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
