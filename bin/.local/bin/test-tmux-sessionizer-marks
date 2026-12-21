@@ -237,6 +237,7 @@ rows() {
         t = text[i]
         if (sub(/^▌ /, "", t) == 0) continue
         sub(/ *$/, "", t)
+        sub(/^ +/, "", t)
         printf "%d %s\n", (i > prompt ? i - prompt : prompt - i), t
       }
     }' | sort -n | cut -d' ' -f2- | paste -sd'|' -
@@ -249,7 +250,7 @@ queried()  { [ "$(query)" = "$1" ]; }
 # One row as tmux would draw it, escapes and all. fzf draws a gutter before every
 # row; the row the cursor is on wears a background there, the others do not.
 row_drawn() { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -F -- "$1" | head -1; }
-pointed()   { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌ //; s/ *$//'; }
+pointed()   { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌ *//; s/ *$//'; }
 pointing()  { [ "$(pointed)" = "$1" ]; }
 # What a row is dressed in: its escapes alone, in order. Compared, never spelled:
 # how dim "dimmed" is will be tuned by eye.

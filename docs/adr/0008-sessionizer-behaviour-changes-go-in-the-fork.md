@@ -62,8 +62,9 @@ already in the picker, so nothing more is drawn for it:
   it, or its seat lacks the hooks (the spec's Further Notes).
 - **Marks**: the `Marks` header and the footer's `1-9  jump to mark` and `ctrl-o  edit
   marks`.
-- **Groups**: the group headers, the dim group name before each member, a coloured group's
-  tinted header, and the footer's `ctrl-t  group`.
+- **Groups**: the group headers, centred, with no group name repeated before the members
+  under them (only a marked member wears its group's dim name), a coloured group's tinted
+  header, and the footer's `ctrl-t  group`.
 - **Oldest-first order**: the order itself. A session made after the others is listed last
   among the sessions, not in its alphabetical place; one landing by name has lost it.
 - **Live refresh**: the list moving while the picker is open. A session made, killed or

@@ -145,6 +145,7 @@ rows() {
         t = text[i]
         if (sub(/^▌[ ┃]/, "", t) == 0) continue
         sub(/ *$/, "", t)
+        sub(/^ +/, "", t)
         printf "%d %s\n", (i > prompt ? i - prompt : prompt - i), t
       }
     }' | sort -n | cut -d' ' -f2- | paste -sd'|' -
@@ -153,13 +154,13 @@ has_rows() { [ "$(rows)" = "$1" ]; }
 are_rows() { # <test name> <rows>
   if until_ok 5 has_rows "$2"; then ok; else bad "$1" "rows: [$(rows)]"; fi; }
 # The rows fzf has selected, in any order: those with its marker in the gutter.
-selected() { pane | list_half | sed -n 's/^▌┃//p' | sed 's/ *$//' | LC_ALL=C sort | paste -sd'|' -; }
+selected() { pane | list_half | sed -n 's/^▌┃ *//p' | sed 's/ *$//' | LC_ALL=C sort | paste -sd'|' -; }
 is_selected() { [ "$(selected)" = "$(printf '%s' "$1" | tr '|' '\n' | LC_ALL=C sort | paste -sd'|' -)" ]; }
 selection_is() { # <test name> <rows, any order>
   if until_ok 5 is_selected "$2"; then ok; else bad "$1" "selected: [$(selected)] rows: [$(rows)]"; fi; }
 query()    { pane | list_half | sed -n 's/^> \{0,1\}//p' | head -1 | sed 's/ *$//'; }
 queried()  { [ "$(query)" = "$1" ]; }
-pointed()  { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌[ ┃]//; s/ *$//'; }
+pointed()  { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌[ ┃] *//; s/ *$//'; }
 pointing() { [ "$(pointed)" = "$1" ]; }
 # A row at a time, up and then down, until the cursor is on <row>.
 point_at() { # <row>
@@ -193,7 +194,7 @@ DIRS="$FIX/dirs/zinc"
 # a dead one to Tab on. Its directory is gone too, so its row says "(missing)",
 # and its name is not its line.
 printf '[old]\nghost\t%s\n' "$FIX/g" > "$GROUPS_FILE"
-ALL="old|old ghost (missing)|[TMUX] alpha|[TMUX] beta|[TMUX] gamma|[TMUX] delta|$DIRS"
+ALL="old|ghost (missing)|[TMUX] alpha|[TMUX] beta|[TMUX] gamma|[TMUX] delta|$DIRS"
 
 # ==========================================================================
 # Three selected sessions join one new group in one action
@@ -248,10 +249,10 @@ rm -f "$MARKS"
 # ==========================================================================
 start_picker
 are_rows "setup: three sessions are under trio now" \
-  "old|old ghost (missing)|trio|trio [TMUX] alpha|trio [TMUX] beta|trio [TMUX] gamma|[TMUX] delta|$DIRS"
+  "old|ghost (missing)|trio|[TMUX] alpha|[TMUX] beta|[TMUX] gamma|[TMUX] delta|$DIRS"
 point_at trio
 T send-keys -t "$RUN" Tab
-if until_ok 3 pointing "old ghost (missing)" && [ -z "$(selected)" ]; then ok
+if until_ok 3 pointing "ghost (missing)" && [ -z "$(selected)" ]; then ok
 else bad "Tab on a group's header selects nothing, and moves on" "selected: [$(selected)] on: [$(pointed)]"; fi
 point_at "$DIRS"
 T send-keys -t "$RUN" Tab
@@ -290,10 +291,10 @@ closed_cleanly "the picker closes cleanly after grouping one"
 # ==========================================================================
 start_picker
 are_rows "setup: delta is under solo" \
-  "old|old ghost (missing)|trio|trio [TMUX] alpha|trio [TMUX] beta|trio [TMUX] gamma|solo|solo [TMUX] delta|$DIRS"
-tab_on ghost "old ghost (missing)"
-tab_on delta "solo [TMUX] delta"
-selection_is "Tab selects a gone member as well as a live one" "old ghost (missing)|solo [TMUX] delta"
+  "old|ghost (missing)|trio|[TMUX] alpha|[TMUX] beta|[TMUX] gamma|solo|[TMUX] delta|$DIRS"
+tab_on ghost "ghost (missing)"
+tab_on delta "[TMUX] delta"
+selection_is "Tab selects a gone member as well as a live one" "ghost (missing)|[TMUX] delta"
 wipe
 T send-keys -t "$RUN" C-t
 chooser_opens "2 sessions" "ctrl-t opens the chooser for a gone member and a live one"
@@ -309,15 +310,15 @@ closed_cleanly "the picker closes cleanly after regrouping"
 # Enter goes to the row under the cursor, selection or not
 # ==========================================================================
 start_picker
-tab_on alpha "trio [TMUX] alpha"
-tab_on beta "trio [TMUX] beta"
-selection_is "setup: two rows are selected" "trio [TMUX] alpha|trio [TMUX] beta"
-point_at "trio [TMUX] gamma"
+tab_on alpha "[TMUX] alpha"
+tab_on beta "[TMUX] beta"
+selection_is "setup: two rows are selected" "[TMUX] alpha|[TMUX] beta"
+point_at "[TMUX] gamma"
 T send-keys -t "$RUN" Enter
 closed_cleanly "Enter with rows selected leaves the picker cleanly"
 if until_ok 10 on gamma; then ok; else bad "Enter with rows selected goes to the row under the cursor" "client on: [$(current)]"; fi
 start_picker
-point_at "trio [TMUX] beta"
+point_at "[TMUX] beta"
 T send-keys -t "$RUN" Enter
 closed_cleanly "Enter with nothing selected leaves the picker cleanly"
 if until_ok 10 on beta; then ok; else bad "Enter with nothing selected goes to the row under the cursor" "client on: [$(current)]"; fi
@@ -326,13 +327,13 @@ if until_ok 10 on beta; then ok; else bad "Enter with nothing selected goes to t
 # The live refresh keeps the selection
 # ==========================================================================
 start_picker
-tab_on alpha "trio [TMUX] alpha"
-tab_on gamma "trio [TMUX] gamma"
-selection_is "setup: two rows are selected" "trio [TMUX] alpha|trio [TMUX] gamma"
+tab_on alpha "[TMUX] alpha"
+tab_on gamma "[TMUX] gamma"
+selection_is "setup: two rows are selected" "[TMUX] alpha|[TMUX] gamma"
 live epsilon "$FIX/e"
 shows_epsilon() { rows | grep -qF '[TMUX] epsilon'; }
 until_ok 10 shows_epsilon || bad "setup: a new session appears while the picker is open" "rows: [$(rows)]"
-selection_is "a refresh that reloads the list keeps the selection" "trio [TMUX] alpha|trio [TMUX] gamma"
+selection_is "a refresh that reloads the list keeps the selection" "[TMUX] alpha|[TMUX] gamma"
 groups_before="$(cat "$GROUPS_FILE")"
 T send-keys -t "$RUN" C-t
 chooser_opens "2 sessions" "ctrl-t after a refresh groups what was selected before it"

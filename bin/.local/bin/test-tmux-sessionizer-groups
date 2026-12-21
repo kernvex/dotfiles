@@ -483,6 +483,7 @@ rows() {
         t = text[i]
         if (sub(/^▌ /, "", t) == 0) continue
         sub(/ *$/, "", t)
+        sub(/^ +/, "", t)
         printf "%d %s\n", (i > prompt ? i - prompt : prompt - i), t
       }
     }' | sort -n | cut -d' ' -f2- | paste -sd'|' -
@@ -499,7 +500,7 @@ are_row_set()  { # <test name> <rows, any order>
 query()    { T capture-pane -p -t "$RUN" 2>/dev/null | list_half | sed -n 's/^> \{0,1\}//p' | head -1 | sed 's/ *$//'; }
 queried()  { [ "$(query)" = "$1" ]; }
 row_drawn() { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -F -- "$1" | head -1; }
-pointed()   { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌ //; s/ *$//'; }
+pointed()   { T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | grep -E $'\033\\[[0-9;]*48;[0-9;]*m▌' | sed $'s/\033\\[[0-9;]*m//g; s/^▌ *//; s/ *$//'; }
 pointing()  { [ "$(pointed)" = "$1" ]; }
 # Up, a row at a time, until the cursor is on <row>: in fzf's default layout the
 # list runs up from the prompt.
@@ -511,6 +512,16 @@ point_at() { # <row>
 # What a row is dressed in: its escapes alone, in order. Compared, never spelled.
 dress()     { row_drawn "$1" | grep -o $'\033\\[[0-9;]*m' | tr -d '\n' | cat -v; }
 sessions()  { T list-sessions -F '#{session_name} #{session_path}' | sort; }
+# A header is centred in the list: as many columns to its left, after fzf's
+# gutter, as to its right, before the preview's box, give or take the column fzf
+# keeps for its scrollbar.
+centred() { # <header>
+  T capture-pane -p -t "$RUN" 2>/dev/null | WANT="$1" perl -CSD -ne '
+    if (/^\x{258C} ( *)\Q$ENV{WANT}\E( *)[\x{256D}\x{2502}\x{2570}]/) {
+      $ok = length($1) > 0 && abs(length($1) - length($2)) <= 2; last }
+    END { exit($ok ? 0 : 1) }'
+}
+all_centred() { centred Marks && centred web && centred ops; }
 
 W="$HOME/work"
 mkdir -p "$W/kept" "$W/zed" "$W/clash" "$W/elsewhere"
@@ -541,20 +552,22 @@ host	$FIX/host
 EOF
 printf 'beta\t%s\nzed\t%s\n' "$FIX/b" "$W/zed" > "$MARKS"
 groups_before="$(cat "$GROUPS_FILE")"
-ALL="Marks|1 ops [TMUX] beta|2 ops zed|web|web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash|ops|ops kept|[TMUX] delta|[TMUX] eps|[TMUX] clash|$DIRS"
+ALL="Marks|1 ops [TMUX] beta|2 ops zed|web|[TMUX] gamma|[TMUX] alpha|gone (missing)|clash|ops|kept|[TMUX] delta|[TMUX] eps|[TMUX] clash|$DIRS"
 
 for extra in '' "TS_COLOUR_RULES=('name:gamma:green')"; do
   given="${extra:+, with colour rules}"; given="${given:-, without colour rules}"
   if start_picker "$extra"; then ok; else bad "the picker draws$given" "pane: [$(T capture-pane -p -t "$RUN")]"; fi
   are_rows "marks, then each group under its header in creation order, members in join order, then the rest$given" "$ALL"
+  if until_ok 5 all_centred; then ok
+  else bad "each section's header sits in the middle of the list$given" "screen: [$(T capture-pane -p -t "$RUN")]"; fi
   # Exact (the quote), or the letters could be found scattered along the temp path.
-  T send-keys -t "$RUN" -l "'web"
-  are_row_set "typing a group's name lists its members, without the headers$given" \
-    "web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash"
+  T send-keys -t "$RUN" -l "'gamma"
+  are_row_set "a member under its header is found by its own name, and carries no tag$given" "[TMUX] gamma"
   T send-keys -t "$RUN" C-u
   until_ok 5 queried ""
+  are_rows "clearing the query brings the sections back$given" "$ALL"
   T send-keys -t "$RUN" -l "'ops"
-  are_row_set "a marked member is found by its group's name, under its mark$given" "1 ops [TMUX] beta|2 ops zed|ops kept"
+  are_row_set "a marked member is found by its group's name, under its mark$given" "1 ops [TMUX] beta|2 ops zed"
   quit
 done
 
@@ -562,7 +575,7 @@ done
 # first row Enter acts on, its first member ---
 mv "$MARKS" "$MARKS.aside"
 start_picker
-if until_ok 5 pointing "web [TMUX] gamma"; then ok
+if until_ok 5 pointing "[TMUX] gamma"; then ok
 else bad "with no marks the cursor starts on the first group's first member, not its header" "on: [$(pointed)]"; fi
 quit
 mv "$MARKS.aside" "$MARKS"
@@ -571,9 +584,11 @@ mv "$MARKS.aside" "$MARKS"
 start_picker
 sleep 2.5
 are_rows "the sections outlive the picker's refresh" "$ALL"
+if all_centred; then ok
+else bad "the headers stay centred across the refresh" "screen: [$(T capture-pane -p -t "$RUN")]"; fi
 S groups join web delta "$FIX/d" >/dev/null
 are_rows "a session that joins a group while the picker is open moves under its header" \
-  "Marks|1 ops [TMUX] beta|2 ops zed|web|web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash|web [TMUX] delta|ops|ops kept|[TMUX] eps|[TMUX] clash|$DIRS"
+  "Marks|1 ops [TMUX] beta|2 ops zed|web|[TMUX] gamma|[TMUX] alpha|gone (missing)|clash|[TMUX] delta|ops|kept|[TMUX] eps|[TMUX] clash|$DIRS"
 S groups leave delta "$FIX/d" >/dev/null
 are_rows "and back out when it leaves" "$ALL"
 quit
@@ -582,13 +597,14 @@ quit
 mv "$MARKS" "$WORK/marks.saved"
 start_picker
 are_rows "with no marks, the groups come first" \
-  "web|web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash|ops|ops kept|ops [TMUX] beta|ops zed|[TMUX] delta|[TMUX] eps|[TMUX] clash|$DIRS"
-if [ "$(dress 'web gone (missing)')" != "$(dress 'web [TMUX] gamma')" ]; then ok
-else bad "a dead member is drawn apart from a live one" "gone: [$(dress 'web gone (missing)')] gamma: [$(dress 'web [TMUX] gamma')]"; fi
-if [ "$(dress 'ops kept')" = "$(dress 'web gone (missing)')" ]; then ok
-else bad "every dead member is drawn alike" "kept: [$(dress 'ops kept')] gone: [$(dress 'web gone (missing)')]"; fi
-if [ "$(dress 'web [TMUX] alpha')" = "$(dress 'web [TMUX] gamma')" ]; then ok
-else bad "live members are drawn alike" "alpha: [$(dress 'web [TMUX] alpha')] gamma: [$(dress 'web [TMUX] gamma')]"; fi
+  "web|[TMUX] gamma|[TMUX] alpha|gone (missing)|clash|ops|kept|[TMUX] beta|zed|[TMUX] delta|[TMUX] eps|[TMUX] clash|$DIRS"
+# Away from gamma, the first member, which the cursor is on and draws its own.
+if [ "$(dress 'gone (missing)')" != "$(dress '[TMUX] alpha')" ]; then ok
+else bad "a dead member is drawn apart from a live one" "gone: [$(dress 'gone (missing)')] alpha: [$(dress '[TMUX] alpha')]"; fi
+if [ "$(dress 'kept')" = "$(dress 'gone (missing)')" ]; then ok
+else bad "every dead member is drawn alike" "kept: [$(dress 'kept')] gone: [$(dress 'gone (missing)')]"; fi
+if [ -n "$(dress '[TMUX] alpha')" ] && [ "$(dress '[TMUX] alpha')" = "$(dress '[TMUX] beta')" ]; then ok
+else bad "live members are drawn alike" "alpha: [$(dress '[TMUX] alpha')] beta: [$(dress '[TMUX] beta')]"; fi
 quit
 mv "$WORK/marks.saved" "$MARKS"
 
@@ -598,16 +614,16 @@ unchanged() { # <test name>
   else bad "$1" "rc: [$(cat "$RC" 2>/dev/null)] on: [$(current)] groups: [$(cat "$GROUPS_FILE")]"; fi; }
 start_picker
 before="$(sessions)" groups_before="$(cat "$GROUPS_FILE")"
-point_at "web gone (missing)"
+point_at "gone (missing)"
 wipe; T send-keys -t "$RUN" Enter
 said "Enter on a member whose directory is gone says so" '~/work/gone no longer exists'
 unchanged "a member whose directory is gone is kept, and nothing is opened"
-point_at "web clash"
+point_at "clash"
 wipe; T send-keys -t "$RUN" Enter
 said "Enter on a member whose name is taken elsewhere says where each is" \
   'clash is already a session in ~/work/elsewhere, not ~/work/clash'
 unchanged "a clash opens nothing"
-if point_at "ops kept"; then ok; else bad "the cursor reaches a dead member" "on: [$(pointed)]"; fi
+if point_at "kept"; then ok; else bad "the cursor reaches a dead member" "on: [$(pointed)]"; fi
 leave Enter
 if until_ok 10 on kept; then ok; else bad "Enter on a member whose session is gone goes there" "client on: [$(current)]"; fi
 check "the member is reopened under its name, in its directory" "kept $W/kept" \
@@ -615,14 +631,14 @@ check "the member is reopened under its name, in its directory" "kept $W/kept" \
 
 start_picker
 are_rows "a reopened member is listed live, in its place in its group" \
-  "Marks|1 ops [TMUX] beta|2 ops zed|web|web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash|ops|ops [TMUX] kept|[TMUX] delta|[TMUX] eps|[TMUX] clash|$DIRS"
+  "Marks|1 ops [TMUX] beta|2 ops zed|web|[TMUX] gamma|[TMUX] alpha|gone (missing)|clash|ops|[TMUX] kept|[TMUX] delta|[TMUX] eps|[TMUX] clash|$DIRS"
 quit
 
 # --- A group whose last member leaves is gone from the picker too ---
 S groups leave kept "$W/kept" >/dev/null
 start_picker
 are_rows "a group with no one left to list has no header" \
-  "Marks|1 ops [TMUX] beta|2 ops zed|web|web [TMUX] gamma|web [TMUX] alpha|web gone (missing)|web clash|[TMUX] delta|[TMUX] eps|[TMUX] clash|[TMUX] kept|$DIRS"
+  "Marks|1 ops [TMUX] beta|2 ops zed|web|[TMUX] gamma|[TMUX] alpha|gone (missing)|clash|[TMUX] delta|[TMUX] eps|[TMUX] clash|[TMUX] kept|$DIRS"
 quit
 
 # --- A coloured group's header is drawn in its colour (ticket 15); the colour
@@ -631,7 +647,7 @@ quit
 exact_dress() {
   T capture-pane -e -p -t "$RUN" 2>/dev/null | list_half | WANT="$1" perl -CSD -ne '
     chomp; my $r = $_; (my $t = $r) =~ s/\e\[[0-9;:]*m//g;
-    $t =~ s/^\x{258C} //; $t =~ s/\s+$//;
+    $t =~ s/^\x{258C} +//; $t =~ s/\s+$//;
     if ($t eq $ENV{WANT}) { print join("", $r =~ /(\e\[[0-9;:]*m)/g); exit }' | cat -v
 }
 dressed_alike() { [ "$(exact_dress "$1")" = "$(exact_dress "$2")" ]; }
@@ -641,21 +657,21 @@ printf '[web] blue\ngamma\t%s\n\n[api] pink\nalpha\t%s\n\n[docs]\ndelta\t%s\n\n[
   "$FIX/c" "$FIX/a" "$FIX/d" "$FIX/e" > "$GROUPS_FILE"
 start_picker "TS_COLOUR_RULES=('name:gamma:green')"
 are_rows "coloured groups are listed as any other" \
-  "Marks|1 [TMUX] beta|2 zed|web|web [TMUX] gamma|api|api [TMUX] alpha|docs|docs [TMUX] delta|odd|odd [TMUX] eps|[TMUX] clash|[TMUX] kept|$DIRS"
+  "Marks|1 [TMUX] beta|2 zed|web|[TMUX] gamma|api|[TMUX] alpha|docs|[TMUX] delta|odd|[TMUX] eps|[TMUX] clash|[TMUX] kept|$DIRS"
 if dressed_apart web docs; then ok
 else bad "a coloured group's header is drawn apart from an uncoloured one's" "web: [$(exact_dress web)] docs: [$(exact_dress docs)]"; fi
 if dressed_apart web api; then ok
 else bad "two colours are drawn apart" "web: [$(exact_dress web)] api: [$(exact_dress api)]"; fi
 if dressed_alike odd docs; then ok
 else bad "a colour a group may not carry, written by hand, is drawn as none" "odd: [$(exact_dress odd)] docs: [$(exact_dress docs)]"; fi
-member_before="$(exact_dress 'web [TMUX] gamma')"
+member_before="$(exact_dress '[TMUX] gamma')"
 S groups colour web none >/dev/null
 if until_ok 5 dressed_alike web docs; then ok
 else bad "a colour taken off is followed by the open picker" "web: [$(exact_dress web)] docs: [$(exact_dress docs)]"; fi
 check "the colour rule paints a member's line the same, whatever its group's colour" \
-  "$member_before" "$(exact_dress 'web [TMUX] gamma')"
-if [ "$(exact_dress 'web [TMUX] gamma')" != "$(exact_dress 'docs [TMUX] delta')" ]; then ok
-else bad "setup: the colour rule paints gamma's line" "gamma: [$(exact_dress 'web [TMUX] gamma')]"; fi
+  "$member_before" "$(exact_dress '[TMUX] gamma')"
+if [ "$(exact_dress '[TMUX] gamma')" != "$(exact_dress '[TMUX] delta')" ]; then ok
+else bad "setup: the colour rule paints gamma's line" "gamma: [$(exact_dress '[TMUX] gamma')]"; fi
 quit
 printf '%s\n' "$saved_groups" > "$GROUPS_FILE"
 

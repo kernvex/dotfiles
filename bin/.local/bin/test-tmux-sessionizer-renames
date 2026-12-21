@@ -262,6 +262,7 @@ rows() {
         t = text[i]
         if (sub(/^▌ /, "", t) == 0) continue
         sub(/ *$/, "", t)
+        sub(/^ +/, "", t)
         printf "%d %s\n", (i > prompt ? i - prompt : prompt - i), t
       }
     }' | sort -n | cut -d' ' -f2- | paste -sd'|' -
@@ -270,7 +271,7 @@ has_rows() { [ "$(rows)" = "$1" ]; }
 finished() { [ -s "$RC" ]; }
 
 if start_picker; then ok; else bad "the picker draws" "pane: [$(T capture-pane -p -t "$RUN")]"; fi
-want="Marks|1 api work [TMUX] sigma|2 docs alpha|3|4 api work [TMUX] delta|api work|api work beta|docs|docs [TMUX] zeta|[TMUX] other|$FIX/dirs/zinc"
+want="Marks|1 api work [TMUX] sigma|2 docs alpha|3|4 api work [TMUX] delta|api work|beta|docs|[TMUX] zeta|[TMUX] other|$FIX/dirs/zinc"
 if until_ok 5 has_rows "$want"; then ok
 else bad "the picker lists the renamed sessions in their marks and groups; alpha in the other directory is still its own" "rows: [$(rows)]"; fi
 T send-keys -t "$RUN" Escape
