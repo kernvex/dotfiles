@@ -26,6 +26,9 @@ set -uo pipefail
 HERE="$(cd -P "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 FIXTURES="$HERE/../../../test-fixtures/claude-code-2.1.352"
 SOCK="claude-tmux-test-$$"
+# A suite run from a backgrounded conversation inherits its job: without this,
+# the hooks under test would go looking for the live panes that view it.
+unset CLAUDE_JOB_DIR
 PASS=0; FAIL=0
 
 T() { command tmux -L "$SOCK" "$@"; }
@@ -155,6 +158,7 @@ setup() {
   mkdir -p "$SCRATCH/.local/bin"
   ln -sf "$HERE/claude-tmux-name" "$SCRATCH/.local/bin/claude-tmux-name"
   ln -sf "$HERE/claude-tmux-watch" "$SCRATCH/.local/bin/claude-tmux-watch"
+  ln -sf "$HERE/claude-tmux-state" "$SCRATCH/.local/bin/claude-tmux-state"
   T kill-server 2>/dev/null; sleep 0.2
   T -f /dev/null new-session -d -s main -x 120 -y 30 bash || {
     echo "cannot start scratch server"; exit 1; }
@@ -222,6 +226,81 @@ t_track_no_tmux_is_noop() {
   hook_json aaaa /tmp/x | HOME="$SCRATCH" TMUX= TMUX_PANE= \
     "$HERE/claude-tmux-track" >/dev/null; code=$?
   assert_exit "track outside tmux exits 0" 0 "$code"
+}
+
+# A conversation sent to the background (/bg) starts again in Claude Code's
+# daemon, in a worker with no tmux in its environment; the pane it left only
+# views it. The pane's tracked conversation ends its transcript with a
+# "continued-in" record naming the job's session, and the worker's own
+# SessionStart is tracked onto that pane. Synthetic, shaped on 2.1.353.
+JOB=b0b0b0b0
+job_world() { # -> PANE, PROJ, ORIGIN, NOW; the pane tracking ORIGIN, continued in JOB
+  PANE="$(T display -p -t main '#{pane_id}')"
+  job_clean
+  PROJ="$SCRATCH/projects/-sample-src-teapot"; mkdir -p "$PROJ" "$SCRATCH/jobs/$JOB"
+  ORIGIN=22222222-2222-4222-8222-222222222222
+  NOW=33333333-3333-4333-8333-333333333333
+  hook_json "$ORIGIN" /tmp/teapot "$PROJ/$ORIGIN.jsonl" | SUT_PANE="$PANE" sut claude-tmux-track >/dev/null
+  printf '{"type":"continued-in","sessionId":"%s","continuedInSessionId":"%s-2222-4222-8222-222222222222"}\n' \
+    "$ORIGIN" "$JOB" > "$PROJ/$ORIGIN.jsonl"
+}
+# The main pane is shared with the tests after these: what they stamped goes.
+job_clean() {
+  local o
+  for o in @claude_job @claude_state @claude_turn @claude_asked @claude_agents \
+           @claude_prompting @claude_subagents @claude_transcript @claude_transcript_base; do
+    T set -pu -t "$PANE" "$o" 2>/dev/null
+  done
+}
+in_worker() { # <script> [job]  — reads stdin; run as the daemon's worker runs it
+  env -u TMUX -u TMUX_PANE HOME="$SCRATCH" XDG_STATE_HOME="$SCRATCH/.local/state" \
+    CLAUDE_JOB_DIR="$SCRATCH/jobs/${2:-$JOB}" PATH="$SHIM:$PATH" "$HERE/$1"
+}
+
+t_track_background_job_stamps_the_pane_viewing_it() {
+  local out code
+  job_world
+  out="$(hook_json "$NOW" /tmp/teapot "$PROJ/$NOW.jsonl" | in_worker claude-tmux-track)"; code=$?
+  assert_exit "track in a background worker exits 0" 0 "$code"
+  assert_eq "track in a background worker is silent" "" "$out"
+  assert_eq "the viewing pane is stamped with the job's conversation" "$NOW" \
+    "$(T show -pv -t "$PANE" @claude_session 2>/dev/null)"
+  assert_eq "and with its transcript" "$PROJ/$NOW.jsonl" \
+    "$(T show -pv -t "$PANE" @claude_transcript 2>/dev/null)"
+  assert_eq "and with the job" "$JOB" "$(T show -pv -t "$PANE" @claude_job 2>/dev/null)"
+  assert_eq "the job's conversation is logged against the pane" "$PANE $NOW" \
+    "$(tail -1 "$SCRATCH/.local/state/claude-tmux/sessions.log" | cut -f2,3 | tr '\t' ' ')"
+  # The transcript now tracked has no continued-in record: the job stamp is
+  # what still leads the worker's state hook to the pane.
+  printf '{"session_id":"%s","hook_event_name":"UserPromptSubmit","prompt":"go on"}' "$NOW" \
+    | in_worker claude-tmux-state
+  assert_eq "the worker's next event still reaches the pane" "working" \
+    "$(T show -pv -t "$PANE" @claude_state 2>/dev/null)"
+  job_clean
+}
+
+t_track_own_claude_takes_the_pane_back() {
+  job_world
+  hook_json "$NOW" /tmp/teapot "$PROJ/$NOW.jsonl" | in_worker claude-tmux-track >/dev/null
+  hook_json 44444444-4444-4444-8444-444444444444 /tmp/teapot | SUT_PANE="$PANE" sut claude-tmux-track >/dev/null
+  assert_eq "a Claude started in the pane clears the job" "" \
+    "$(T show -pv -t "$PANE" @claude_job 2>/dev/null)"
+  printf '{"session_id":"%s","hook_event_name":"UserPromptSubmit","prompt":"go on"}' "$NOW" \
+    | in_worker claude-tmux-state
+  assert_eq "and the job's events no longer reach the pane" "" \
+    "$(T show -pv -t "$PANE" @claude_state 2>/dev/null)"
+  job_clean
+}
+
+t_track_job_no_pane_views_is_noop() {
+  local before out code
+  job_world
+  before="$(T show -pv -t "$PANE" @claude_session 2>/dev/null)"
+  out="$(hook_json "$NOW" /tmp/teapot "$PROJ/$NOW.jsonl" | in_worker claude-tmux-track c0c0c0c0)"; code=$?
+  assert_exit "track for a job no pane views exits 0" 0 "$code"
+  assert_eq "and says nothing" "" "$out"
+  assert_eq "and stamps nothing" "$before" "$(T show -pv -t "$PANE" @claude_session 2>/dev/null)"
+  job_clean
 }
 
 t_track_bad_json_is_noop() {
@@ -1361,6 +1440,9 @@ main() {
   t_track_keeps_its_state_under_xdg_state_home
   t_track_no_tmux_is_noop
   t_track_bad_json_is_noop
+  t_track_background_job_stamps_the_pane_viewing_it
+  t_track_own_claude_takes_the_pane_back
+  t_track_job_no_pane_views_is_noop
   t_track_concurrent_trim_no_data_loss
   t_track_fail_open_on_held_lock
   t_name_pushes_window_name_as_title

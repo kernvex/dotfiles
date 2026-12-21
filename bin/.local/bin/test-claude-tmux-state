@@ -43,7 +43,7 @@ for tool in fzf perl python3 cc; do
   command -v "$tool" >/dev/null 2>&1 || { echo "SKIP: no $tool"; exit 0; }
 done
 
-unset TMUX TMUX_PANE FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND
+unset TMUX TMUX_PANE CLAUDE_JOB_DIR FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND
 unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME
 export SHELL=/bin/sh
 
@@ -235,6 +235,126 @@ through "$P" '"SessionEnd"'
 shows "an ended conversation shows no state" "" "$(window_mark teapot brew)"
 event "$P" session-start-resume
 shows "a resumed conversation is your turn" "●" "$(window_mark teapot brew)"
+
+# --------------------------------------------------------------------------
+# A question asked in the reply's text, as a grilling round asks it: lines
+# opening with ❓. Nothing fires for it but the turn's Stop, so it is read off
+# the Stop's last_assistant_message. Synthetic: the measured Stop with its
+# message replaced.
+# --------------------------------------------------------------------------
+said() { # <reply text>  -> the measured Stop, ending with that reply
+  python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1])); d["last_assistant_message"] = sys.argv[2]; print(json.dumps(d))' \
+    "$FIXTURES/events/stop.json" "$1" | hook "$P"
+}
+ROUND=$'Two questions before anything is built.\n\n❓ **Q1** - **Spout**: Should the spout face left?\n\n➡️ Yes, left.\n\n---\n\n❓ **Q2** - **Lid**: Keep the lid?\n\n➡️ Yes.'
+event "$P" user-prompt-submit
+said "$ROUND"
+shows "a reply that asks a round of ❓ questions is question" "?" "$(window_mark teapot brew)"
+event "$P" user-prompt-submit-task-notification
+shows "a subagent's report arriving is working" "◐" "$(window_mark teapot brew)"
+said "The subagent reports 1 file. Your answers to Q1 and Q2 are still open."
+shows "the turn that takes up the report leaves the round unanswered: question" "?" "$(window_mark teapot brew)"
+event "$P" user-prompt-submit-task-notification
+event "$P" interrupt-stop
+shows "nor does such a turn interrupted" "?" "$(window_mark teapot brew)"
+event "$P" user-prompt-submit
+shows "the answers sent are working" "◐" "$(window_mark teapot brew)"
+event "$P" stop
+shows "and the turn after them ends at your turn" "●" "$(window_mark teapot brew)"
+event "$P" user-prompt-submit
+said "The ❓ marker opens each question; none is asked here."
+shows "a ❓ that opens no line asks nothing" "●" "$(window_mark teapot brew)"
+event "$P" user-prompt-submit
+said "$ROUND"
+event "$P" session-start-resume
+shows "a conversation started again forgets the round" "●" "$(window_mark teapot brew)"
+
+# A question asked in plain prose, as a reply asks for a go-ahead: its last
+# line ends in a question mark.
+event "$P" user-prompt-submit
+said $'The plan is drafted: four labels, the map, then six tickets.\n\nWant me to create the four labels, the map and these six tickets on sample/teapot?'
+shows "a reply that ends by asking for a go-ahead is question" "?" "$(window_mark teapot brew)"
+event "$P" user-prompt-submit-task-notification
+said "The subagent reports 1 file."
+shows "and stays a question past a subagent's report" "?" "$(window_mark teapot brew)"
+event "$P" user-prompt-submit
+shows "the go-ahead given is working" "◐" "$(window_mark teapot brew)"
+event "$P" stop
+shows "and its turn ends at your turn" "●" "$(window_mark teapot brew)"
+event "$P" user-prompt-submit
+said $'Shall I go on?\n\n**Should the spout face left?**  \n'
+shows "a closing question in bold, with trailing space, is question" "?" "$(window_mark teapot brew)"
+event "$P" user-prompt-submit
+said $'After that, does one agent work through A? No: A is blocked.\n\nNothing is left to start.'
+shows "a question asked and answered mid-reply asks nothing" "●" "$(window_mark teapot brew)"
+event "$P" user-prompt-submit
+said $'Run it like this:\n\n```sh\ntest -n "$x" && echo set?\n```'
+shows "a code block closing the reply asks nothing" "●" "$(window_mark teapot brew)"
+
+# ==========================================================================
+# A conversation sent to the background (/bg): Claude Code's daemon carries it
+# on in a worker of its own, and the pane is left a viewer of it. The worker's
+# hooks run with no TMUX and no TMUX_PANE, but with CLAUDE_JOB_DIR naming the
+# job, and the conversation the pane was tracking ends its transcript with a
+# "continued-in" record naming the job's session. That record is how the hook
+# finds the pane. Synthetic: shaped on Claude Code 2.1.353's own files.
+# ==========================================================================
+G="$(claude_session bgpot brew)"
+until_ok 5 running_claude "$G" || bad "setup: the mock Claude runs in the background's pane" "it does not"
+PROJ="$WORK/claude/projects/-sample-src-bgpot"
+mkdir -p "$PROJ" "$WORK/claude/jobs/b0b0b0b0"
+ORIGIN=22222222-2222-4222-8222-222222222222
+JOBSID=b0b0b0b0-2222-4222-8222-222222222222
+NOWSID=33333333-3333-4333-8333-333333333333
+# What the pane's own Claude reported before it was sent away, read by the
+# real tracking hook: the pane is stamped with that conversation.
+python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1])); d["session_id"] = sys.argv[2]; d["transcript_path"] = sys.argv[3]
+print(json.dumps(d))' "$FIXTURES/events/session-start-startup.json" "$ORIGIN" "$PROJ/$ORIGIN.jsonl" \
+  | HOME="$HOME_DIR" XDG_STATE_HOME="$HOME_DIR/.local/state" TMUX="$SOCKPATH,0,0" TMUX_PANE="$G" \
+    "$HERE/claude-tmux-track"
+event "$G" session-start-startup
+shows "setup: the pane's conversation waits at your turn" "●" "$(window_mark bgpot brew)"
+{ printf '{"type":"user","sessionId":"%s"}\n' "$ORIGIN"
+  printf '{"type":"continued-in","timestamp":"2026-12-20T11:30:06.992Z","sessionId":"%s","continuedInSessionId":"%s"}\n' \
+    "$ORIGIN" "$JOBSID"; } > "$PROJ/$ORIGIN.jsonl"
+
+# The hook, run as the daemon's worker runs it: no tmux in its environment.
+worker() { # [fixture]  stdin when none: one hook input
+  local src="${1:+$FIXTURES/events/$1.json}"
+  python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1]) if sys.argv[1] else sys.stdin)
+d["session_id"] = sys.argv[2]; d["transcript_path"] = sys.argv[3]
+print(json.dumps(d))' "${src:-}" "$NOWSID" "$PROJ/$NOWSID.jsonl" \
+    | env -u TMUX -u TMUX_PANE HOME="$HOME_DIR" XDG_STATE_HOME="$HOME_DIR/.local/state" \
+        CLAUDE_JOB_DIR="${JOB:-$WORK/claude/jobs/b0b0b0b0}" "$HERE/claude-tmux-state"
+}
+worker user-prompt-submit
+shows "a backgrounded conversation's prompt is working, in the pane that views it" "◐" "$(window_mark bgpot brew)"
+worker subagent-start
+shows "its subagents are counted there" "◐ 1" "$(window_mark bgpot brew)"
+worker pre-tool-use-ask-user-question
+worker permission-request-ask-user-question
+shows "its AskUserQuestion is question" "?" "$(window_mark bgpot brew)"
+worker post-tool-use-ask-user-question
+worker stop
+shows "its finished turn is your turn, still counted" "● 1" "$(window_mark bgpot brew)"
+worker user-prompt-submit
+python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1])); d["last_assistant_message"] = "Want me to push main?"; print(json.dumps(d))' \
+  "$FIXTURES/events/stop.json" | worker
+shows "and a question asked in its reply's text is question" "?" "$(window_mark bgpot brew)"
+shows "no other pane is touched" "●" "$(window_mark teapot brew)"
+
+# A job whose conversation no pane was tracking has nowhere to show.
+JOB="$WORK/claude/jobs/c0c0c0c0" worker user-prompt-submit
+shows "a job that no pane views changes nothing" "?" "$(window_mark bgpot brew)"
+# Neither tmux nor a job: the hook does nothing, and says nothing.
+out="$(env -u TMUX -u TMUX_PANE -u CLAUDE_JOB_DIR HOME="$HOME_DIR" XDG_STATE_HOME="$HOME_DIR/.local/state" \
+  "$HERE/claude-tmux-state" < "$FIXTURES/events/user-prompt-submit.json" 2>&1)"; rc=$?
+shows "outside tmux and any job, the hook prints nothing and exits 0" "0:" "$rc:$out"
+T kill-session -t bgpot
 
 # --------------------------------------------------------------------------
 # The foreground guard: a stamp counts only while Claude runs in the pane.

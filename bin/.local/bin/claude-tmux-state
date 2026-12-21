@@ -27,7 +27,8 @@ subagent's prompt is open, else the conversation's own state.
     PreToolUse of AskUserQuestion     question
     UserPromptSubmit, any other PreToolUse, PostToolUse(Failure),
     PostToolBatch, Pre/PostCompact    working
-    Stop, StopFailure, Interrupt      your turn
+    Stop, StopFailure, Interrupt      your turn, or question while a question
+                                      asked in text is unanswered (below)
     SessionStart, source startup or resume   your turn, and both sets emptied
                                       (a pane killed with kill -9 never sent
                                       SessionEnd); source clear: your turn;
@@ -37,10 +38,22 @@ subagent's prompt is open, else the conversation's own state.
   Anything else is ignored. Approving a permission prompt fires nothing, so
   *needs permission* lasts until the approved tool finishes.
 
+  A question can also be asked in a reply's text: a grilling round (a line
+  opening with ❓), or a reply whose last line ends in a question mark
+  ("Want me to ...?"). Nothing fires for it, so a Stop whose
+  last_assistant_message asks so marks it asked (a heuristic on the text,
+  not a measured event), and the turn rests at *question* instead of
+  *your turn* until it is answered. Only the user's own prompt answers it: a
+  UserPromptSubmit whose prompt is a <task-notification> is Claude taking up
+  a background task's report, and its turn rests at *question* again, whatever
+  its reply says. SessionStart (startup, resume, clear) and SessionEnd forget it.
+
 Pane options written (the interface for readers):
   @claude_state      permission | question | your-turn | working; unset when none
   @claude_subagents  running subagents, a number; unset when none
-Private to this hook: @claude_turn (the conversation's own state),
+@claude_job, the background job a pane views, is shared with
+claude-tmux-track. Private to this hook: @claude_turn (the conversation's own state),
+@claude_asked (1 while a question asked in text is unanswered),
 @claude_agents and @claude_prompting (the two id sets, space-separated).
 
 Stamps outlive Claude (kill -9 skips every exit hook), so a reader counts them
@@ -51,14 +64,35 @@ Every event also starts the server's transcript watcher if it is not running
 (claude-tmux-watch --ensure): the watcher exits when no conversation pane is
 left, or may crash, and SessionStart alone would not bring it back.
 
+A conversation sent to the background (/bg) is carried on by Claude Code's
+daemon, in a worker with no TMUX or TMUX_PANE; the pane it left runs only a
+viewer, which fires no hooks. The worker's hooks still come here, with
+CLAUDE_JOB_DIR naming the job (its session id's first eight characters), and
+the conversation the pane was tracking (@claude_transcript, written by
+claude-tmux-track) ends its transcript with a "continued-in" record naming
+the job's session. So a hook with no pane stamps every pane, on any of this
+user's tmux servers, whose tracked transcript was continued in its job, and
+nothing when none is. Measured on Claude Code 2.1.353; Claude Code calls
+these files internal, so a change there quietly costs this path, not the rest.
+
+A pane found so is stamped with the job (@claude_job), because
+claude-tmux-track, run in the same worker, points the pane's @claude_transcript
+at the job's own conversation, whose transcript has no such record; a Claude
+started in the pane itself clears the stamp (claude-tmux-track). The lookup is
+also offered to claude-tmux-track as `claude-tmux-state --job-panes <job>`.
+
 Contract (the same as claude-tmux-track's): print NOTHING to stdout; ALWAYS
 exit 0, since these hooks sit in the path of every tool call and permission
-prompt; no-op outside tmux. Errors land in hook.err.
+prompt; no-op outside tmux and outside a background job. Errors land in
+hook.err.
 """
 import fcntl
 import hashlib
 import json
 import os
+import re
+import socket
+import stat
 import subprocess
 import sys
 import time
@@ -80,12 +114,34 @@ QUESTION_TOOL = "AskUserQuestion"
 # went with the old one. Only these two were measured; "clear" is typed at the
 # prompt, and "compact" (or anything else) may come in the middle of a turn.
 FRESH_START = {"startup", "resume"}
+# A question asked in the reply's own text, read off the Stop's
+# last_assistant_message, since nothing else fires for it: a grilling round,
+# each question on a line of its own opening with ❓, or a reply whose last
+# line asks something ("Want me to ...?"), after trailing space and closing
+# markup are stripped. A question asked and answered mid-reply is not one.
+ROUND = re.compile(r"^\s*\u2753", re.M)
+CLOSING_MARKUP = " \t*_`'\")]\u00bb\u201d\u2019"
+QUESTION_MARKS = ("?", "\uff1f", "\u061f")  # ASCII, fullwidth, Arabic-script
+# A prompt Claude submits itself, to take up a background task's report. It is
+# not the user's answer, so it leaves a question asked in text unanswered.
+TASK_NOTIFICATION = "<task-notification>"
 
 
-def transition(d, turn, running, prompting):
-    """The state after one hook input: (turn, running, prompting), or None
-    when the event changes nothing. turn is the conversation's own state
-    ("" for none); running and prompting are sets of agent ids."""
+def asks(d):
+    message = d.get("last_assistant_message")
+    if not isinstance(message, str):
+        return False
+    if ROUND.search(message):
+        return True
+    lines = [line for line in message.splitlines() if line.strip()]
+    return bool(lines) and lines[-1].rstrip(CLOSING_MARKUP).endswith(QUESTION_MARKS)
+
+
+def transition(d, turn, asked, running, prompting):
+    """The state after one hook input: (turn, asked, running, prompting), or
+    None when the event changes nothing. turn is the conversation's own state
+    ("" for none); asked is whether a question asked in a reply's text is
+    still unanswered; running and prompting are sets of agent ids."""
     event = d.get("hook_event_name") or ""
     agent = d.get("agent_id") or ""
     tool = d.get("tool_name") or ""
@@ -102,31 +158,114 @@ def transition(d, turn, running, prompting):
             prompting = prompting - {agent}
         else:
             return None
-        return turn, running, prompting
+        return turn, asked, running, prompting
 
     if event == "PermissionRequest":
-        return ("question" if tool == QUESTION_TOOL else "permission"), running, prompting
+        return ("question" if tool == QUESTION_TOOL else "permission"), asked, running, prompting
     if event == "PreToolUse" and tool == QUESTION_TOOL:
-        return "question", running, prompting
+        return "question", asked, running, prompting
+    if event == "UserPromptSubmit":
+        prompt = d.get("prompt")
+        answered = not (isinstance(prompt, str) and prompt.lstrip().startswith(TASK_NOTIFICATION))
+        return "working", asked and not answered, running, prompting
     if event in WORKING:
-        return "working", running, prompting
+        return "working", asked, running, prompting
     if event in YOUR_TURN:
-        return "your-turn", running, prompting
+        asked = asked or (event == "Stop" and asks(d))
+        return ("question" if asked else "your-turn"), asked, running, prompting
     if event == "SessionStart":
         source = d.get("source") or ""
         if source in FRESH_START:
-            return "your-turn", set(), set()
+            return "your-turn", False, set(), set()
         if source == "clear":
-            return "your-turn", running, prompting
+            return "your-turn", False, running, prompting
         return None
     if event == "SessionEnd":
-        return "", set(), set()
+        return "", False, set(), set()
     return None
 
 
-def tmux(*args):
-    return subprocess.run(["tmux", *args], stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True)
+def tmux(sock, *args):
+    return subprocess.run(["tmux", "-S", sock, *args], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=5)
+
+
+def continued_in(transcript):
+    """The session a conversation was carried on in, from the "continued-in"
+    record that ends its transcript; "" when there is none."""
+    try:
+        with open(transcript, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 16384))
+            tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    for line in reversed(tail.splitlines()):
+        if '"continued-in"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("type") == "continued-in":
+            return str(record.get("continuedInSessionId") or "")
+    return ""
+
+
+def serving(sock):
+    """Whether a tmux server answers on this socket. Servers that have gone
+    leave their sockets behind (a scratch server killed by a test leaves one
+    each), and a refused connect costs nothing next to running tmux on it."""
+    try:
+        if not stat.S_ISSOCK(os.stat(sock).st_mode):
+            return False
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.2)
+            probe.connect(sock)
+        return True
+    except OSError:
+        return False
+
+
+def job_panes(job):
+    """Every (server socket, pane) viewing background job `job`: the panes,
+    on any of this user's tmux servers, already stamped with the job
+    (@claude_job), or whose tracked conversation (@claude_transcript,
+    claude-tmux-track) was continued in the job's session. The job is named
+    by its session id's first eight characters. The stamp is what keeps the
+    link once claude-tmux-track points @claude_transcript at the job's own
+    conversation, whose transcript has no such record."""
+    if len(job) < 8:
+        return []
+    base = os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", "tmux-%d" % os.getuid())
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    found, seen = [], {}
+    for name in names:
+        sock = os.path.join(base, name)
+        if not serving(sock):
+            continue
+        try:
+            panes = tmux(sock, "list-panes", "-a", "-F",
+                         US.join(("#{pane_id}", "#{@claude_job}", "#{@claude_transcript}")))
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if panes.returncode != 0:
+            continue
+        for line in panes.stdout.splitlines():
+            pane, stamped, transcript = (line.split(US) + ["", ""])[:3]
+            if stamped == job:
+                found.append((sock, pane))
+                continue
+            if not transcript:
+                continue
+            if transcript not in seen:
+                seen[transcript] = continued_in(transcript)
+            if seen[transcript].startswith(job):
+                found.append((sock, pane))
+    return found
 
 
 def locked(sock):
@@ -153,31 +292,55 @@ def words(text):
     return set(text.split())
 
 
-def stamp(pane, turn, running, prompting):
+def stamp(sock, pane, turn, asked, running, prompting):
     shown = "permission" if prompting else turn
     args = []
     for option, value in (("@claude_turn", turn),
+                          ("@claude_asked", "1" if asked else ""),
                           ("@claude_agents", " ".join(sorted(running))),
                           ("@claude_prompting", " ".join(sorted(prompting))),
                           ("@claude_state", shown),
                           ("@claude_subagents", str(len(running)) if running else "")):
         args += (["set", "-p", "-t", pane, option, value] if value
                  else ["set", "-pu", "-t", pane, option]) + [";"]
-    tmux(*args[:-1])
+    tmux(sock, *args[:-1])
 
 
-def ensure_watcher():
+def ensure_watcher(sock):
     if not os.access(WATCH, os.X_OK):
         return
-    subprocess.Popen([WATCH, "--ensure"], stdin=subprocess.DEVNULL,
+    env = dict(os.environ, TMUX=sock + ",0,0")
+    subprocess.Popen([WATCH, "--ensure"], env=env, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
 
 
+def apply(d, sock, pane, job=""):
+    lock = locked(sock)
+    try:
+        now = tmux(sock, "display", "-p", "-t", pane,
+                   US.join(("#{@claude_turn}", "#{@claude_asked}",
+                            "#{@claude_agents}", "#{@claude_prompting}", "#{@claude_job}")))
+        if now.returncode != 0:
+            return
+        turn, asked, running, prompting, stamped = (
+            now.stdout.rstrip("\n").split(US) + ["", "", "", ""])[:5]
+        if job and stamped != job:
+            tmux(sock, "set", "-p", "-t", pane, "@claude_job", job)
+        after = transition(d, turn, asked == "1", words(running), words(prompting))
+        if after is not None:
+            stamp(sock, pane, *after)
+    finally:
+        if lock is not None:
+            lock.close()
+
+
 def main():
-    sock = os.environ.get("TMUX", "").split(",")[0]
-    pane = os.environ.get("TMUX_PANE", "")
-    if not sock or not pane:
+    if sys.argv[1:2] == ["--job-panes"]:
+        # For claude-tmux-track, which stamps the same panes: one
+        # "socket<TAB>pane" line for each.
+        for server, target in job_panes(sys.argv[2] if len(sys.argv) > 2 else ""):
+            sys.stdout.write("%s\t%s\n" % (server, target))
         return
     try:
         d = json.load(sys.stdin)
@@ -186,22 +349,24 @@ def main():
     if not isinstance(d, dict):
         return
 
-    if d.get("hook_event_name") != "SessionEnd":
-        ensure_watcher()
+    sock = os.environ.get("TMUX", "").split(",")[0]
+    pane = os.environ.get("TMUX_PANE", "")
+    job = ""
+    if sock and pane:
+        targets = [(sock, pane)]
+    else:
+        # A conversation sent to the background runs in the daemon's worker,
+        # with no tmux of its own: it is shown in the panes that view its job.
+        job = os.path.basename(os.environ.get("CLAUDE_JOB_DIR", "").rstrip("/"))
+        targets = job_panes(job)
+    if not targets:
+        return
 
-    lock = locked(sock)
-    try:
-        now = tmux("display", "-p", "-t", pane,
-                   US.join(("#{@claude_turn}", "#{@claude_agents}", "#{@claude_prompting}")))
-        if now.returncode != 0:
-            return
-        turn, running, prompting = (now.stdout.rstrip("\n").split(US) + ["", ""])[:3]
-        after = transition(d, turn, words(running), words(prompting))
-        if after is not None:
-            stamp(pane, *after)
-    finally:
-        if lock is not None:
-            lock.close()
+    if d.get("hook_event_name") != "SessionEnd":
+        for server in sorted({server for server, _ in targets}):
+            ensure_watcher(server)
+    for server, target in targets:
+        apply(d, server, target, job)
 
 
 if __name__ == "__main__":

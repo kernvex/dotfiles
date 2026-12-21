@@ -14,9 +14,18 @@
 # start of each new Claude Code version also starts the drift probe
 # (claude-tmux-probe --on-start), detached.
 #
+# A conversation sent to the background (/bg) starts again in Claude Code's
+# daemon, in a worker with no TMUX or TMUX_PANE; the pane it left runs only a
+# viewer, which fires no hooks. Started there, with CLAUDE_JOB_DIR naming the
+# job, this stamps the panes that view the job instead: the ones
+# `claude-tmux-state --job-panes` finds (ADR 0016), each also stamped
+# @claude_job, which keeps them found once @claude_transcript points here. A
+# Claude started in a pane of its own clears @claude_job: the pane is its now.
+#
 # Contract (spec): print NOTHING to stdout on success — SessionStart stdout is
 # injected into the session's context. ALWAYS exit 0 — a broken hook must
-# never block a claude launch. No-op outside tmux. Errors land in hook.err.
+# never block a claude launch. No-op outside tmux and outside a background
+# job. Errors land in hook.err.
 set -u
 
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/claude-tmux"
@@ -93,8 +102,18 @@ main() {
   # The drift probe's own Claude (claude-tmux-probe) is never tracked: it
   # lives on a throwaway server and its conversation is deleted.
   [ -z "${CLAUDE_TMUX_PROBE:-}" ] || return 0
-  [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] || return 0
   command -v tmux >/dev/null 2>&1 || return 0
+
+  # The panes to stamp: this one, or every pane viewing this background job,
+  # one "socket<TAB>pane" line each.
+  local job="" targets=""
+  if [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ]; then
+    targets="${TMUX%%,*}"$'\t'"$TMUX_PANE"
+  elif [ -n "${CLAUDE_JOB_DIR:-}" ] && [ -x "$HOME/.local/bin/claude-tmux-state" ]; then
+    job="$(basename "${CLAUDE_JOB_DIR%/}")"
+    targets="$("$HOME/.local/bin/claude-tmux-state" --job-panes "$job" 2>/dev/null)" || return 0
+  fi
+  [ -n "$targets" ] || return 0
 
   # The first start of a new Claude Code version probes its transcript format
   # (ADR 0017). The probe compares the version against the last verified one
@@ -118,6 +137,18 @@ f = lambda k: str(d.get(k) or "").replace("\x1f", " ").replace("\n", " ")
 print(f("session_id"), f("cwd"), f("transcript_path"), sep="\x1f")' 2>/dev/null) || true
   [ -n "${sid:-}" ] || return 0
 
+  local sock pane
+  while IFS=$'\t' read -r sock pane; do
+    [ -n "$sock" ] && [ -n "$pane" ] || continue
+    ( export TMUX="$sock,0,0" TMUX_PANE="$pane"; track_pane "$sid" "$cwd" "$transcript" "$job" )
+  done <<< "$targets"
+  return 0
+}
+
+# Stamp one pane, TMUX_PANE on the server TMUX names, with the conversation.
+track_pane() { # <sid> <cwd> <transcript> <job, or "" for the pane's own Claude>
+  local sid="$1" cwd="$2" transcript="$3" job="$4"
+
   # Sanitize cwd: replace tabs and newlines with spaces. Tabs round-trip into
   # the manifest as 8-field rows, breaking the 7-column contract; however,
   # tab-bearing paths only degrade the cwd-fallback, as join keys elsewhere
@@ -127,6 +158,11 @@ print(f("session_id"), f("cwd"), f("transcript_path"), sep="\x1f")' 2>/dev/null)
 
   tmux set -p -t "$TMUX_PANE" @claude_session "$sid" 2>/dev/null || return 0
   tmux set -p -t "$TMUX_PANE" @claude_cwd "${cwd:-}" 2>/dev/null
+  if [ -n "$job" ]; then
+    tmux set -p -t "$TMUX_PANE" @claude_job "$job" 2>/dev/null
+  else
+    tmux set -pu -t "$TMUX_PANE" @claude_job 2>/dev/null
+  fi
 
   # Claude's end of the handle and colour lives in the transcript. The file
   # may not exist yet (nothing is written before the first command), which

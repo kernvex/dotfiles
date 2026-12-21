@@ -50,6 +50,26 @@ whose foreground is not Claude as having no state, whatever was last written.
   never set the conversation's state, except that a subagent's open permission
   prompt shows the pane as *needs permission*. The spec's "Conversation state"
   holds the measured transitions.
+- **A question asked in plain text is read off the reply, the one place the
+  text is read.** A grilling round or a closing "Want me to…?" fires nothing but
+  the turn's Stop, so those panes showed *your turn*. The Stop hook input carries
+  the reply as `last_assistant_message`. A line opening with `❓`, or a last line
+  ending in a question mark, therefore makes it *question* until the user's own
+  next prompt. This reads Claude's words, not Claude Code's rendering, so it
+  does not reopen the screen-scraping option above. It can still misfire on a
+  reply that ends in a rhetorical question, and that cost is accepted.
+- **A hook does not always run in the pane it stamps.** `/bg` hands a conversation
+  to Claude Code's daemon. Its hooks then run in a worker with no tmux in its
+  environment, while the pane keeps only a viewer and its last stamp, frozen. The
+  worker's hook finds the pane instead. The pane's tracked transcript ends with a
+  `continued-in` record naming the worker's job (`CLAUDE_JOB_DIR`), so the pane
+  is still stamped by a hook, not read off the screen. The pane is then stamped
+  with the job (`@claude_job`), because `claude-tmux-track` in the same worker
+  points the pane's `@claude_transcript` at the job's own conversation, whose
+  transcript has no such record. A Claude started in the pane clears that stamp.
+  The link rests on files
+  Claude Code calls internal: if it breaks, only backgrounded conversations go
+  quiet again.
 - **Marks are reached by a bare digit, because Option+digit is spoken for.** The
   Karabiner profile maps Option+0–9 to window slots, so an Alt+digit binding inside
   the picker would never receive the key. A digit pressed while the search box is
