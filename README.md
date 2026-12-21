@@ -72,6 +72,7 @@ already-running Claude processes need a restart to pick up the environment.
 | Setting / binding | Why |
 |---|---|
 | `set-environment -g CLAUDE_CODE_TMUX_TRUECOLOR 1` | Claude clamps itself to 256 colours whenever `$TMUX` is set, which renders its orange (`#d97757`) as pink (colour 174). This opts out. |
+| `set-environment -g CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN 1` | Claude's fullscreen renderer keeps the conversation out of tmux's scrollback, and with the mouse off nothing can scroll it. This pins the inline renderer, whatever the `tui` setting or the fullscreen offer says. |
 | `set -g focus-events on` | Claude tracks focus to pause its spinner when you are in another pane. |
 | `set -g mouse off` | Off on purpose — see [Which tmux binary runs here](#which-tmux-binary-runs-here). Every mouse gesture in a plain pane is a copy-mode entry, and copy-mode entry is where tmux 3.7 aborted the whole server on macOS 26. Scrollback is `prefix [`; selection is WezTerm-native. Claude nags about the wheel; ignore it. |
 | `set -g history-limit 200000` | One AI turn can exceed the 2000-line default scrollback. |

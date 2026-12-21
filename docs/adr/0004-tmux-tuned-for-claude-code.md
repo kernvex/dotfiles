@@ -50,6 +50,17 @@ now nearly moot: tmux suppresses the line-number gutter in copy mode entered by 
 `C-n` cancels and re-enters through the `copy-mode` command rather than through the mouse, and it
 is the entry route that sets the per-mode flag tmux clears for a wheel.
 
+**Added 2026-12-20: Claude's fullscreen renderer is kept out.** Keyboard-only scrollback has a
+precondition: the conversation has to be in tmux's scrollback at all. Claude Code's fullscreen
+renderer (`/tui fullscreen`, `CLAUDE_CODE_NO_FLICKER`, or its one-time offer at startup) draws
+on the alternate screen and scrolls itself with the wheel. Under `mouse off` the wheel never
+reaches it, and `prefix [` shows only what was printed before the switch. One pane ended up
+there without `/tui` being typed and while `settings.json` said `"tui": "default"`, so the
+setting cannot be the guard. `set-environment -g CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN 1` is: it
+was measured to keep the inline renderer against both the env var and a `"tui": "fullscreen"`
+setting. If the mouse is ever restored, fullscreen becomes usable again and this line is the one
+to revisit.
+
 **Ctrl-f.** The sessionizer was bound in two places, and both had a hole. The fish
 binding only fires at a fish prompt, so inside any full-screen TUI the keystroke goes to
 that program instead — the jump reflex silently stopped working exactly where the
