@@ -68,6 +68,16 @@ return {
   bidi_enabled = true,
   bidi_direction = "LeftToRight",
 
+  -- Unicode 14 cell widths, so an emoji written with VS16 (U+FE0F) -- the arrow
+  -- in "➡️ Yes" -- takes TWO cells, as it does in tmux. The default, 9, gives it
+  -- one, so every redraw tmux places by column after such a character lands a
+  -- cell off. Scrolling copy mode over a Claude transcript left the previous
+  -- row's letters in the gaps ("❓YQ1 -tHowsdo Irlearn" for "❓ Q1 - How do I
+  -- learn") and ate the space after the arrow ("➡️Yes"). Measured: the same
+  -- scroll reads clean with tmux as the outer terminal, and clean in WezTerm
+  -- started with --config unicode_version=14; it is garbled only on the default.
+  unicode_version = 14,
+
   -- color_scheme = "Batman",
   line_height = 1.0,
   harfbuzz_features = { "ss13" },
