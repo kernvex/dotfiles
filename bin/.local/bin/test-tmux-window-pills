@@ -102,6 +102,10 @@ MOCKSRC
   rm -rf "$dir"
 }
 build_mock "$SHIM/2.1.999"
+# Since 2.1.354 Claude Code is an app bundle whose binary is named `claude`, and
+# that is the name tmux reports. Outside $SHIM, which the hooks have on PATH.
+mkdir -p "$SCRATCH/bundle"
+build_mock "$SCRATCH/bundle/claude"
 
 T -f "$CONF" new-session -d -s pills -x 160 -y 30 -c "$SCRATCH" bash \
   || { echo "could not start scratch server"; exit 1; }
@@ -130,7 +134,8 @@ label_of()  { pill "$1" "$2" | cut -d' ' -f2; }
 # Making conversations
 # ---------------------------------------------------------------------------
 transcript_of() { printf '%s' "$SCRATCH/.claude/projects/-scratch/$1.jsonl"; }
-is_mock() { [ "$(T display -p -t "$1" '#{pane_current_command}')" = 2.1.999 ]; }
+MOCK="$SHIM/2.1.999"   # the binary claude_in runs
+is_mock() { [ "$(T display -p -t "$1" '#{pane_current_command}')" = "${MOCK##*/}" ]; }
 track() { # <pane> <uuid> — the SessionStart hook, run as Claude runs it
   local tr rc; tr="$(transcript_of "$2")"
   printf '{"session_id":"%s","transcript_path":"%s","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' \
@@ -148,7 +153,7 @@ claude_in() { # <pane> [lines] — start a conversation in a shell pane (it outl
   uuid="$(printf '14000000-0000-4000-8000-%012d' "${1#%}")"
   tr="$(transcript_of "$uuid")"; mkdir -p "$(dirname "$tr")"
   [ -z "${2:-}" ] || printf '%s\n' "$2" > "$tr"
-  T send-keys -t "$1" "PATH=$SHIM:\$PATH MOCK_TRANSCRIPT=$tr MOCK_SESSION_ID=$uuid 2.1.999" Enter
+  T send-keys -t "$1" "PATH=$SHIM:\$PATH MOCK_TRANSCRIPT=$tr MOCK_SESSION_ID=$uuid $MOCK" Enter
   until_ok 5 is_mock "$1" || setup_fail "the mock Claude runs in $1"
   track "$1" "$uuid"
 }
@@ -311,6 +316,22 @@ t_colour_left_behind_by_a_dead_claude_is_not_worn() {
     "$(shell_pill active)" "$(pill "$pane" active)"
 }
 
+t_claude_named_claude_is_claude() {
+  # The app bundle's binary (2.1.354 on): the same pills, the same colours read
+  # by the watcher, and the same shell pill once it is killed.
+  local MOCK="$SCRATCH/bundle/claude" plain blue
+  plain="$(conversation)"
+  expect_eq "a binary named claude: its pill is orange" "$(thm peach)" "$(number_of "$plain" inactive)"
+  expect_eq "a binary named claude: its active pill is yellow|peach" \
+    "$(thm yellow) $(thm peach)" "$(pill "$plain" active)"
+  blue="$(conversation blue)"
+  expect_eq "a binary named claude: its colour is worn" "$(thm blue)" "$(number_of "$blue" inactive)"
+  pkill -9 -P "$(T display -p -t "$blue" '#{pane_pid}')" claude
+  until_ok 5 not_mock "$blue" || fail "setup: the mock named claude died"
+  expect_eq "a binary named claude: killed, it leaves a shell window's pill" \
+    "$(shell_pill inactive)" "$(pill "$blue" inactive)"
+}
+
 t_colour_default_is_orange_again() {
   # /color default resets the conversation's colour: its pill is an
   # uncoloured one again.
@@ -336,6 +357,7 @@ t_resumed_colour_is_worn() {
 }
 
 t_allowed_colour_is_worn
+t_claude_named_claude_is_claude
 t_colour_default_is_orange_again
 t_resumed_colour_is_worn
 t_windows_without_a_conversation_are_unchanged

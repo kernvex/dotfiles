@@ -57,8 +57,9 @@ claude-tmux-track. Private to this hook: @claude_turn (the conversation's own st
 @claude_agents and @claude_prompting (the two id sets, space-separated).
 
 Stamps outlive Claude (kill -9 skips every exit hook), so a reader counts them
-only while the pane's foreground command is Claude's: a version number, as the
-window pills test it (#{m:[0-9]*,#{pane_current_command}}).
+only while the pane's foreground command is Claude's: a version number or
+`claude`, as the window pills test it
+(#{||:#{m:[0-9]*,#{pane_current_command}},#{==:#{pane_current_command},claude}}).
 
 Every event also starts the server's transcript watcher if it is not running
 (claude-tmux-watch --ensure): the watcher exits when no conversation pane is

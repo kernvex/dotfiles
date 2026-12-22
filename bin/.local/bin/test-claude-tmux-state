@@ -236,6 +236,16 @@ shows "an ended conversation shows no state" "" "$(window_mark teapot brew)"
 event "$P" session-start-resume
 shows "a resumed conversation is your turn" "●" "$(window_mark teapot brew)"
 
+# Since 2.1.354 Claude Code is an app bundle whose binary is named `claude`, and
+# that is the name tmux reports: its state counts the same.
+mkdir -p "$WORK/bundle"; cp "$MOCK" "$WORK/bundle/claude"
+N="$(MOCK="$WORK/bundle/claude" claude_session kettle boil)"
+named_claude() { [ "$(T display -p -t "$N" '#{pane_current_command}')" = claude ]; }
+until_ok 5 named_claude || bad "setup: the mock named claude runs" "command: $(T display -p -t "$N" '#{pane_current_command}')"
+event "$N" session-start-resume
+shows "a conversation whose binary is named claude shows its state" "●" "$(window_mark kettle boil)"
+T kill-session -t kettle
+
 # --------------------------------------------------------------------------
 # A question asked in the reply's text, as a grilling round asks it: lines
 # opening with ❓. Nothing fires for it but the turn's Stop, so it is read off

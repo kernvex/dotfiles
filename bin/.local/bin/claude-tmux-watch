@@ -36,7 +36,7 @@ Modes:
 
 The watcher, one per tmux server:
   - follows each conversation pane: a pane whose foreground is Claude (the
-    version-number process name, as the state readers and the pills detect
+    process name is a version number or `claude`, as the state readers and the pills detect
     it) and that carries @claude_transcript, stamped by the SessionStart hook;
   - polls about once a second, reading a transcript only when its size or
     modification time changed, and then only the bytes appended since;
@@ -80,7 +80,7 @@ bar. The watcher is the one place that types it in, as `/color <name>`:
     conversation starting in a coloured group's session is owed it, and so is
     every member when the group's colour or its members change.
   - typed only when the prompt is known to be empty: the pane's foreground is
-    Claude (a version number, as the state reader's guard has it) and its
+    Claude (is_claude, the same test as the state reader's guard has it) and its
     conversation state (@claude_state, claude-tmux-state) is *your turn*,
     which a conversation also is the moment it starts; the pane is in no
     mode, since keys sent to a pane in copy mode are copy-mode commands (an
@@ -254,9 +254,9 @@ def push_timeout():
 
 def is_claude(command):
     """Claude is the pane's foreground: the native binary is named after its
-    version. The one detector the state readers, the pills and the picker use
-    (ADR 0016); a bare `claude`, a shell wrapper's name, is not taken for it."""
-    return command[:1].isdigit()
+    version up to 2.1.353, and `claude` from 2.1.354 (an app bundle). The one
+    detector the state readers, the pills and the picker use (ADR 0016)."""
+    return command[:1].isdigit() or command == "claude"
 
 
 def expected_back_within():
@@ -275,7 +275,7 @@ def can_type(tmux, pane):
     *Your turn* alone does not prove it: a draft typed during a turn is still
     in the input box when the turn ends, and a slash-command menu or a dialog
     can be open; a command typed then is sent with the draft as a prompt, or
-    lands in the dialog. So the pane must be at *your turn* (a version number
+    lands in the dialog. So the pane must be at *your turn* (Claude
     in the foreground, ADR 0016), in no mode (keys sent to copy mode are
     copy-mode commands), and its screen must show Claude's input line, empty.
     Read fresh, just before typing: the poll's reading is up to a second old.
